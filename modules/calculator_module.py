@@ -9,7 +9,7 @@ from fractions import Fraction
 from typing import Callable
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -410,16 +410,26 @@ class CalculatorModule(BaseModuleScreen):
         disp_layout.setContentsMargins(14, 12, 14, 12)
         disp_layout.setSpacing(6)
 
+        mono_expr = QFont("Consolas", 13)
+        mono_expr.setStyleHint(QFont.StyleHint.Monospace)
+        mono_expr.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+
         self._expr_input = QLineEdit()
         self._expr_input.setObjectName("CalcExprInput")
+        self._expr_input.setFont(mono_expr)
         self._expr_input.setPlaceholderText("Type expression or use keypad (e.g., sin(30) + 3/4)")
         self._expr_input.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._expr_input.setStyleSheet("font-size: 16px; padding: 8px; font-weight: 500;")
         self._expr_input.returnPressed.connect(self.evaluate)
         disp_layout.addWidget(self._expr_input)
 
+        mono_res = QFont("Consolas", 24, QFont.Weight.Bold)
+        mono_res.setStyleHint(QFont.StyleHint.Monospace)
+        mono_res.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+
         self._result_label = QLabel("0")
         self._result_label.setObjectName("CalcResultLabel")
+        self._result_label.setFont(mono_res)
         self._result_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._result_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._result_label.setStyleSheet("font-size: 32px; font-weight: 800; padding: 2px 6px;")
@@ -660,9 +670,15 @@ class CalculatorModule(BaseModuleScreen):
         return page
 
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+C"), self, activated=self.copy_result)
-        QShortcut(QKeySequence("Escape"), self, activated=lambda: self._handle_button("clear"))
-        QShortcut(QKeySequence("="), self, activated=self.evaluate)
+        QShortcut(QKeySequence("Ctrl+C"), self._calc_page, activated=self.copy_result).setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        QShortcut(QKeySequence("Escape"), self._calc_page, activated=lambda: self._handle_button("clear")).setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        QShortcut(QKeySequence("="), self._calc_page, activated=self.evaluate).setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
 
     def set_calculator_mode(self, mode: str) -> None:
         if mode not in ("Standard", "Scientific", "Converter"):

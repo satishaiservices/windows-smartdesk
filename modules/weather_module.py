@@ -128,11 +128,6 @@ class VectorWeatherIcon(QWidget):
             draw_cloud(w * 0.08, h * 0.08, s / 72.0, "#ADB5BD")
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#FFD43B"))
-            p.drawPolygon(
-                [
-                    Qt.QPoint(int(w * 0.52), int(h * 0.54)) if hasattr(Qt, "QPoint") else None,
-                ]
-            ) if False else None
             from PySide6.QtCore import QPoint
             p.drawPolygon(
                 [

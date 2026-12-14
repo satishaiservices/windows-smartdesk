@@ -15,7 +15,7 @@ import imageio_ffmpeg
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -303,9 +303,13 @@ class SoundRecorderModule(BaseModuleScreen):
 
         time_col = QVBoxLayout()
         time_col.setSpacing(2)
+        timer_font = QFont("Consolas", 22, QFont.Weight.Bold)
+        timer_font.setStyleHint(QFont.StyleHint.Monospace)
+        timer_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         self._timer_label = QLabel("00:00:00")
         self._timer_label.setObjectName("RecorderTimerLabel")
-        self._timer_label.setStyleSheet("font-size: 28px; font-weight: 800; font-family: Consolas, monospace;")
+        self._timer_label.setFont(timer_font)
+        self._timer_label.setStyleSheet('font-size: 28px; font-weight: 800; font-family: Consolas, "Cascadia Mono", monospace;')
         self._state_label = QLabel("Ready (.ogg Opus)")
         self._state_label.setObjectName("MutedLabel")
         time_col.addWidget(self._timer_label)

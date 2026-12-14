@@ -346,13 +346,14 @@ class SmartDeskWindow(QMainWindow):
         else:
             self._status_label.setText("Ready — No background tasks active")
 
-    def _on_theme_changed(
-        self,
-        theme_name: str,
-        mode: str,
-        active_variant: str,
-        palette: ThemePalette,
-    ) -> None:
+    def _on_theme_changed(self, payload: dict) -> None:
+        theme_name = str(payload.get("theme_name", self.theme_manager.theme_name))
+        mode = str(payload.get("mode", self.theme_manager.mode))
+        active_variant = str(payload.get("active_variant", self.theme_manager.active_variant))
+        palette = payload.get("palette")
+        if not isinstance(palette, ThemePalette):
+            palette = self.theme_manager.palette
+
         self.parent_mode_toggle.set_mode(mode)
         self.theme_dropdown.set_theme(theme_name)
         for container in self._child_containers.values():
@@ -361,12 +362,15 @@ class SmartDeskWindow(QMainWindow):
         self._theme_variant_badge.setText(f"{theme_name} • {active_variant} ({mode})")
 
     def _apply_theme(self, palette: ThemePalette) -> None:
+        self.theme_manager.apply_to_app(p=palette)
+        self.setPalette(self.theme_manager.build_qpalette(palette))
         self.setStyleSheet(self.theme_manager.build_stylesheet(palette))
         self._theme_variant_badge.setText(
             f"{self.theme_manager.theme_name} • {self.theme_manager.active_variant} ({self.theme_manager.mode})"
         )
         for module in self.modules.values():
             module.apply_theme(palette)
+        self.update()
 
     def perform_master_shutdown(self) -> None:
         """Stop all active streams/recordings, drain worker pool, and flush SQLite WAL."""

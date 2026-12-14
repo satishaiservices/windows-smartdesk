@@ -5,7 +5,8 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication
 
 from core.app_shell import PARENT_ICO, SmartDeskWindow
@@ -23,10 +24,23 @@ def _configure_windows_app_id() -> None:
             pass
 
 
+def configure_application_style_and_fonts(app: QApplication) -> None:
+    """Force Fusion style (preventing Windows 11 dark-mode bleed) and crisp Segoe UI typography."""
+    app.setStyle("Fusion")
+    default_font = QFont("Segoe UI", 10)
+    default_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    app.setFont(default_font)
+
+
 def main() -> int:
     harden_windows_dll_search()
     _configure_windows_app_id()
+
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
+    configure_application_style_and_fonts(app)
     app.setApplicationName("SmartDesk")
     app.setOrganizationName("Satish Yadav")
     if PARENT_ICO.exists():

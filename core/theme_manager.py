@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication
 
 from core.database import DatabaseManager
 from core.workers import submit_task
@@ -17,6 +19,20 @@ DEFAULT_THEME_NAME = "Dark Coffee & Latte"
 DEFAULT_MODE = "Auto"
 VALID_MODES = ("Day", "Night", "Auto")
 
+REQUIRED_PALETTE_KEYS: tuple[str, ...] = (
+    "bg_primary",
+    "bg_secondary",
+    "card_bg",
+    "card_hover",
+    "border",
+    "text_primary",
+    "text_secondary",
+    "accent",
+    "accent_text",
+    "input_bg",
+    "button_bg",
+)
+
 
 @dataclass(frozen=True)
 class ThemePalette:
@@ -24,11 +40,12 @@ class ThemePalette:
 
     bg_primary: str
     bg_secondary: str
-    bg_card: str
-    bg_card_hover: str
+    card_bg: str
+    card_hover: str
     bg_topbar: str
     bg_statusbar: str
-    bg_input: str
+    input_bg: str
+    button_bg: str
     text_primary: str
     text_secondary: str
     text_muted: str
@@ -42,6 +59,44 @@ class ThemePalette:
     danger: str
     success: str
     warning: str
+
+    # Backward-compatible attribute aliases
+    @property
+    def bg_card(self) -> str:
+        return self.card_bg
+
+    @property
+    def bg_card_hover(self) -> str:
+        return self.card_hover
+
+    @property
+    def bg_input(self) -> str:
+        return self.input_bg
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "bg_primary": self.bg_primary,
+            "bg_secondary": self.bg_secondary,
+            "card_bg": self.card_bg,
+            "card_hover": self.card_hover,
+            "bg_topbar": self.bg_topbar,
+            "bg_statusbar": self.bg_statusbar,
+            "input_bg": self.input_bg,
+            "button_bg": self.button_bg,
+            "text_primary": self.text_primary,
+            "text_secondary": self.text_secondary,
+            "text_muted": self.text_muted,
+            "accent": self.accent,
+            "accent_hover": self.accent_hover,
+            "accent_text": self.accent_text,
+            "border": self.border,
+            "border_hover": self.border_hover,
+            "badge_bg": self.badge_bg,
+            "badge_text": self.badge_text,
+            "danger": self.danger,
+            "success": self.success,
+            "warning": self.warning,
+        }
 
 
 @dataclass(frozen=True)
@@ -71,12 +126,13 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#F7F1E8",
             "bg_secondary": "#EFE5D6",
-            "bg_card": "#FFFDF9",
-            "bg_card_hover": "#F4EADF",
+            "card_bg": "#FFFDF9",
+            "card_hover": "#F4EADF",
             "bg_topbar": "#EDE0CE",
             "bg_statusbar": "#E7D7C1",
-            "bg_input": "#FFFFFF",
-            "text_primary": "#2D1D12",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F9F3EA",
+            "text_primary": "#2B1B10",
             "text_secondary": "#5C3A21",
             "text_muted": "#7D5A40",
             "accent": "#5C3A21",
@@ -93,11 +149,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#1A120D",
             "bg_secondary": "#241912",
-            "bg_card": "#2C1F17",
-            "bg_card_hover": "#38281E",
+            "card_bg": "#2C1F17",
+            "card_hover": "#38281E",
             "bg_topbar": "#221711",
             "bg_statusbar": "#140D09",
-            "bg_input": "#211711",
+            "input_bg": "#211711",
+            "button_bg": "#34241B",
             "text_primary": "#F5ECE2",
             "text_secondary": "#D4A373",
             "text_muted": "#A98970",
@@ -118,11 +175,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#EFF7FB",
             "bg_secondary": "#E1F0F8",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#E6F4FA",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#E6F4FA",
             "bg_topbar": "#DCEEF8",
             "bg_statusbar": "#CFE7F4",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F2F9FD",
             "text_primary": "#0D2B3E",
             "text_secondary": "#155E8A",
             "text_muted": "#4A7A96",
@@ -140,11 +198,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#0B1924",
             "bg_secondary": "#102332",
-            "bg_card": "#152D40",
-            "bg_card_hover": "#1C3B54",
+            "card_bg": "#152D40",
+            "card_hover": "#1C3B54",
             "bg_topbar": "#0F2130",
             "bg_statusbar": "#08131B",
-            "bg_input": "#112536",
+            "input_bg": "#112536",
+            "button_bg": "#19354B",
             "text_primary": "#E6F4FA",
             "text_secondary": "#56B6E8",
             "text_muted": "#8CB4C9",
@@ -165,11 +224,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#EFF6F1",
             "bg_secondary": "#E1EFE5",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#E6F3EA",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#E6F3EA",
             "bg_topbar": "#DAEBE0",
             "bg_statusbar": "#CEE4D5",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F2F8F4",
             "text_primary": "#132A1C",
             "text_secondary": "#1F623B",
             "text_muted": "#4E785D",
@@ -187,11 +247,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#0D1A13",
             "bg_secondary": "#13251B",
-            "bg_card": "#193023",
-            "bg_card_hover": "#213E2E",
+            "card_bg": "#193023",
+            "card_hover": "#213E2E",
             "bg_topbar": "#112219",
             "bg_statusbar": "#09120D",
-            "bg_input": "#13261C",
+            "input_bg": "#13261C",
+            "button_bg": "#1E392A",
             "text_primary": "#E7F4EC",
             "text_secondary": "#5DD39E",
             "text_muted": "#8AB39C",
@@ -212,11 +273,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#F5F2FB",
             "bg_secondary": "#EAE4F7",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#F0EBFA",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#F0EBFA",
             "bg_topbar": "#E4DCF5",
             "bg_statusbar": "#D9CEF0",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F6F3FC",
             "text_primary": "#24193B",
             "text_secondary": "#5D3FA3",
             "text_muted": "#756199",
@@ -234,11 +296,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#161124",
             "bg_secondary": "#1F1833",
-            "bg_card": "#271F40",
-            "bg_card_hover": "#322852",
+            "card_bg": "#271F40",
+            "card_hover": "#322852",
             "bg_topbar": "#1B152D",
             "bg_statusbar": "#100C1A",
-            "bg_input": "#1E1731",
+            "input_bg": "#1E1731",
+            "button_bg": "#2E244A",
             "text_primary": "#F1ECFA",
             "text_secondary": "#B79CED",
             "text_muted": "#9D8DC0",
@@ -259,11 +322,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#F3F5F7",
             "bg_secondary": "#E7EBEF",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#EDF1F5",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#EDF1F5",
             "bg_topbar": "#E2E7EC",
             "bg_statusbar": "#D6DDE4",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F4F6F8",
             "text_primary": "#1C232B",
             "text_secondary": "#43505E",
             "text_muted": "#677685",
@@ -281,11 +345,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#121519",
             "bg_secondary": "#1A1E24",
-            "bg_card": "#22272F",
-            "bg_card_hover": "#2B323C",
+            "card_bg": "#22272F",
+            "card_hover": "#2B323C",
             "bg_topbar": "#171B20",
             "bg_statusbar": "#0D0F12",
-            "bg_input": "#1B2027",
+            "input_bg": "#1B2027",
+            "button_bg": "#282E38",
             "text_primary": "#ECEFF3",
             "text_secondary": "#B2BCC7",
             "text_muted": "#8793A1",
@@ -306,11 +371,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#F0F3FA",
             "bg_secondary": "#E2E8F5",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#EAEFFA",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#EAEFFA",
             "bg_topbar": "#DCE3F3",
             "bg_statusbar": "#CFD9EE",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F2F5FC",
             "text_primary": "#141D38",
             "text_secondary": "#2E468A",
             "text_muted": "#5C6D99",
@@ -328,11 +394,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#0D1121",
             "bg_secondary": "#131930",
-            "bg_card": "#192240",
-            "bg_card_hover": "#212D54",
+            "card_bg": "#192240",
+            "card_hover": "#212D54",
             "bg_topbar": "#11172B",
             "bg_statusbar": "#080B17",
-            "bg_input": "#141B34",
+            "input_bg": "#141B34",
+            "button_bg": "#1E294D",
             "text_primary": "#E9EEFA",
             "text_secondary": "#8DA4F7",
             "text_muted": "#7D8EC2",
@@ -353,11 +420,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#FAF2EE",
             "bg_secondary": "#F2E2DA",
-            "bg_card": "#FFFDFB",
-            "bg_card_hover": "#F7EAE3",
+            "card_bg": "#FFFDFB",
+            "card_hover": "#F7EAE3",
             "bg_topbar": "#EEDBD1",
             "bg_statusbar": "#E5CDC1",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#FBF4F0",
             "text_primary": "#331A12",
             "text_secondary": "#8C3B24",
             "text_muted": "#8E5E4F",
@@ -375,11 +443,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#1C110E",
             "bg_secondary": "#261713",
-            "bg_card": "#301E19",
-            "bg_card_hover": "#3D2620",
+            "card_bg": "#301E19",
+            "card_hover": "#3D2620",
             "bg_topbar": "#231511",
             "bg_statusbar": "#140B09",
-            "bg_input": "#241612",
+            "input_bg": "#241612",
+            "button_bg": "#38231D",
             "text_primary": "#F8ECE8",
             "text_secondary": "#E58B6E",
             "text_muted": "#B5897B",
@@ -400,11 +469,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#F1F5F2",
             "bg_secondary": "#E3EBE5",
-            "bg_card": "#FCFDFC",
-            "bg_card_hover": "#E8F0EA",
+            "card_bg": "#FCFDFC",
+            "card_hover": "#E8F0EA",
             "bg_topbar": "#DCE6DF",
             "bg_statusbar": "#CFDCD3",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#F4F8F5",
             "text_primary": "#1E2A23",
             "text_secondary": "#436350",
             "text_muted": "#667F70",
@@ -422,11 +492,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#121916",
             "bg_secondary": "#19231E",
-            "bg_card": "#202D27",
-            "bg_card_hover": "#293932",
+            "card_bg": "#202D27",
+            "card_hover": "#293932",
             "bg_topbar": "#17201C",
             "bg_statusbar": "#0D1210",
-            "bg_input": "#19231F",
+            "input_bg": "#19231F",
+            "button_bg": "#26352E",
             "text_primary": "#EAF1EC",
             "text_secondary": "#8FB9A1",
             "text_muted": "#7D9B8A",
@@ -447,11 +518,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#FBF1F3",
             "bg_secondary": "#F3E1E5",
-            "bg_card": "#FFFFFF",
-            "bg_card_hover": "#F8EAEF",
+            "card_bg": "#FFFFFF",
+            "card_hover": "#F8EAEF",
             "bg_topbar": "#EED9DF",
             "bg_statusbar": "#E5CBD2",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#FCF4F6",
             "text_primary": "#33141C",
             "text_secondary": "#8A243B",
             "text_muted": "#8D5A66",
@@ -469,11 +541,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#1B0E12",
             "bg_secondary": "#26141A",
-            "bg_card": "#311921",
-            "bg_card_hover": "#3E212B",
+            "card_bg": "#311921",
+            "card_hover": "#3E212B",
             "bg_topbar": "#221117",
             "bg_statusbar": "#13090C",
-            "bg_input": "#241218",
+            "input_bg": "#241218",
+            "button_bg": "#391E27",
             "text_primary": "#FAECEF",
             "text_secondary": "#F07A94",
             "text_muted": "#B57D89",
@@ -494,11 +567,12 @@ THEMES: dict[str, ThemeDefinition] = {
         day={
             "bg_primary": "#FAF6EA",
             "bg_secondary": "#F2EAD4",
-            "bg_card": "#FFFDF7",
-            "bg_card_hover": "#F6EED9",
+            "card_bg": "#FFFDF7",
+            "card_hover": "#F6EED9",
             "bg_topbar": "#ECE1C6",
             "bg_statusbar": "#E3D5B3",
-            "bg_input": "#FFFFFF",
+            "input_bg": "#FFFFFF",
+            "button_bg": "#FCF8EE",
             "text_primary": "#2E230B",
             "text_secondary": "#7D5A10",
             "text_muted": "#867144",
@@ -516,11 +590,12 @@ THEMES: dict[str, ThemeDefinition] = {
         night={
             "bg_primary": "#191409",
             "bg_secondary": "#241D0E",
-            "bg_card": "#2E2512",
-            "bg_card_hover": "#3A2E17",
+            "card_bg": "#2E2512",
+            "card_hover": "#3A2E17",
             "bg_topbar": "#20190C",
             "bg_statusbar": "#120E06",
-            "bg_input": "#221B0D",
+            "input_bg": "#221B0D",
+            "button_bg": "#352B15",
             "text_primary": "#FAF3E1",
             "text_secondary": "#F0B941",
             "text_muted": "#B09A6A",
@@ -548,9 +623,9 @@ def resolve_auto_variant(now: datetime | None = None) -> str:
 
 
 class ThemeManager(QObject):
-    """Manages 10 themes, Day/Night/Auto modes, 30-second auto timer, and SQLite persistence."""
+    """Manages 10 themes, Day/Night/Auto modes, 30s auto timer, QPalette & QSS sync."""
 
-    theme_changed = Signal(str, str, str, object)  # theme_name, mode, active_variant, ThemePalette
+    theme_changed = Signal(dict)  # Emits full theme payload dict on every theme/mode change
 
     def __init__(
         self,
@@ -591,6 +666,16 @@ class ThemeManager(QObject):
     def palette(self) -> ThemePalette:
         theme = THEMES[self._theme_name]
         return theme.day if self._active_variant == "Day" else theme.night
+
+    def current_payload(self) -> dict[str, Any]:
+        pal = self.palette
+        return {
+            "theme_name": self._theme_name,
+            "mode": self._mode,
+            "active_variant": self._active_variant,
+            "palette": pal,
+            **pal.to_dict(),
+        }
 
     def _compute_variant(self) -> str:
         if self._mode == "Auto":
@@ -637,25 +722,82 @@ class ThemeManager(QObject):
         self.check_auto_schedule()
 
     def _emit_change(self) -> None:
-        self.theme_changed.emit(
-            self._theme_name,
-            self._mode,
-            self._active_variant,
-            self.palette,
-        )
+        self.apply_to_app()
+        self.theme_changed.emit(self.current_payload())
 
     def stop(self) -> None:
         self._auto_timer.stop()
 
+    def build_qpalette(self, p: ThemePalette | None = None) -> QPalette:
+        """Construct an explicit QPalette so Windows 11 OS dark mode cannot bleed through."""
+        pal = p or self.palette
+        qp = QPalette()
+
+        c_bg = QColor(pal.bg_primary)
+        c_sec = QColor(pal.bg_secondary)
+        c_card = QColor(pal.card_bg)
+        c_input = QColor(pal.input_bg)
+        c_btn = QColor(pal.button_bg)
+        c_text = QColor(pal.text_primary)
+        c_muted = QColor(pal.text_muted)
+        c_accent = QColor(pal.accent)
+        c_accent_text = QColor(pal.accent_text)
+
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            qp.setColor(group, QPalette.ColorRole.Window, c_bg)
+            qp.setColor(group, QPalette.ColorRole.WindowText, c_text)
+            qp.setColor(group, QPalette.ColorRole.Base, c_input)
+            qp.setColor(group, QPalette.ColorRole.AlternateBase, c_sec)
+            qp.setColor(group, QPalette.ColorRole.ToolTipBase, c_card)
+            qp.setColor(group, QPalette.ColorRole.ToolTipText, c_text)
+            qp.setColor(group, QPalette.ColorRole.Text, c_text)
+            qp.setColor(group, QPalette.ColorRole.Button, c_btn)
+            qp.setColor(group, QPalette.ColorRole.ButtonText, c_text)
+            qp.setColor(group, QPalette.ColorRole.BrightText, c_accent_text)
+            qp.setColor(group, QPalette.ColorRole.Link, c_accent)
+            qp.setColor(group, QPalette.ColorRole.Highlight, c_accent)
+            qp.setColor(group, QPalette.ColorRole.HighlightedText, c_accent_text)
+            qp.setColor(group, QPalette.ColorRole.PlaceholderText, c_muted)
+
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, c_bg)
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, c_muted)
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, c_sec)
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, c_muted)
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, c_sec)
+        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, c_muted)
+        return qp
+
+    def apply_to_app(self, app: QApplication | None = None, p: ThemePalette | None = None) -> None:
+        """Apply both QPalette and QSS across QApplication and every open top-level window."""
+        target_app = app or QApplication.instance()
+        if not isinstance(target_app, QApplication):
+            return
+        pal = p or self.palette
+        target_app.setPalette(self.build_qpalette(pal))
+        qss = self.build_stylesheet(pal)
+        target_app.setStyleSheet(qss)
+        for widget in target_app.topLevelWidgets():
+            widget.setPalette(self.build_qpalette(pal))
+            widget.update()
+
     def build_stylesheet(self, p: ThemePalette | None = None) -> str:
-        """Generate a unified Windows 11 Fluent-inspired Qt stylesheet."""
+        """Generate a comprehensive Windows 11 stylesheet covering all widgets."""
         pal = p or self.palette
         return f"""
-        QMainWindow, QWidget#SmartDeskRoot, QDialog {{
+        QMainWindow, QWidget#SmartDeskRoot, QDialog, QMessageBox {{
             background-color: {pal.bg_primary};
             color: {pal.text_primary};
-            font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-            font-size: 13px;
+            font-family: "Segoe UI", sans-serif;
+            font-size: 10pt;
+        }}
+
+        QWidget, QScrollArea, QSplitter, QSplitter::handle {{
+            color: {pal.text_primary};
+            font-family: "Segoe UI", sans-serif;
+        }}
+
+        QScrollArea, QScrollArea > QWidget > QWidget {{
+            background-color: transparent;
         }}
 
         QFrame#TopBar {{
@@ -666,6 +808,11 @@ class ThemeManager(QObject):
         QFrame#StatusStrip {{
             background-color: {pal.bg_statusbar};
             border-top: 1px solid {pal.border};
+        }}
+
+        QLabel {{
+            background-color: transparent;
+            color: {pal.text_primary};
         }}
 
         QLabel#AppTitleLabel {{
@@ -692,24 +839,24 @@ class ThemeManager(QObject):
         }}
 
         QFrame#ModuleCard {{
-            background-color: {pal.bg_card};
+            background-color: {pal.card_bg};
             border: 1.5px solid {pal.border};
             border-radius: 16px;
         }}
 
         QFrame#ModuleCard:hover {{
-            background-color: {pal.bg_card_hover};
+            background-color: {pal.card_hover};
             border: 1.5px solid {pal.border_hover};
         }}
 
         QFrame#PanelSurface {{
-            background-color: {pal.bg_card};
+            background-color: {pal.card_bg};
             border: 1px solid {pal.border};
             border-radius: 12px;
         }}
 
         QPushButton {{
-            background-color: {pal.bg_card};
+            background-color: {pal.button_bg};
             color: {pal.text_primary};
             border: 1px solid {pal.border};
             border-radius: 8px;
@@ -718,12 +865,24 @@ class ThemeManager(QObject):
         }}
 
         QPushButton:hover {{
-            background-color: {pal.bg_card_hover};
+            background-color: {pal.card_hover};
             border-color: {pal.border_hover};
         }}
 
         QPushButton:pressed {{
             background-color: {pal.bg_secondary};
+        }}
+
+        QPushButton:checked {{
+            background-color: {pal.accent};
+            color: {pal.accent_text};
+            border-color: {pal.accent};
+        }}
+
+        QPushButton:disabled {{
+            background-color: {pal.bg_secondary};
+            color: {pal.text_muted};
+            border-color: {pal.border};
         }}
 
         QPushButton#AccentButton {{
@@ -753,7 +912,7 @@ class ThemeManager(QObject):
         }}
 
         QPushButton#IconCircleButton {{
-            background-color: {pal.bg_card};
+            background-color: {pal.button_bg};
             color: {pal.text_secondary};
             border: 1px solid {pal.border};
             border-radius: 15px;
@@ -788,7 +947,7 @@ class ThemeManager(QObject):
         }}
 
         QPushButton[segmented="true"]:hover {{
-            background-color: {pal.bg_card_hover};
+            background-color: {pal.card_hover};
         }}
 
         QPushButton[segmented="true"]:checked {{
@@ -797,12 +956,12 @@ class ThemeManager(QObject):
         }}
 
         QComboBox {{
-            background-color: {pal.bg_card};
+            background-color: {pal.input_bg};
             color: {pal.text_primary};
             border: 1px solid {pal.border};
             border-radius: 8px;
             padding: 5px 10px;
-            min-width: 170px;
+            min-width: 140px;
         }}
 
         QComboBox:hover {{
@@ -810,15 +969,15 @@ class ThemeManager(QObject):
         }}
 
         QComboBox QAbstractItemView {{
-            background-color: {pal.bg_card};
+            background-color: {pal.card_bg};
             color: {pal.text_primary};
             border: 1px solid {pal.border};
             selection-background-color: {pal.accent};
             selection-color: {pal.accent_text};
         }}
 
-        QLineEdit, QTextEdit, QPlainTextEdit, QListWidget {{
-            background-color: {pal.bg_input};
+        QLineEdit, QTextEdit, QPlainTextEdit, QListWidget, QSpinBox, QDoubleSpinBox {{
+            background-color: {pal.input_bg};
             color: {pal.text_primary};
             border: 1px solid {pal.border};
             border-radius: 8px;
@@ -827,8 +986,31 @@ class ThemeManager(QObject):
             selection-color: {pal.accent_text};
         }}
 
-        QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {{
+        QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
             border: 1.5px solid {pal.accent};
+        }}
+
+        QLineEdit#CalcExprInput, QLabel#CalcResultLabel, QLabel#RecorderTimerLabel {{
+            font-family: Consolas, "Cascadia Mono", monospace;
+        }}
+
+        QTableView {{
+            background-color: {pal.input_bg};
+            color: {pal.text_primary};
+            border: 1px solid {pal.border};
+            border-radius: 8px;
+            gridline-color: {pal.border};
+            selection-background-color: {pal.accent};
+            selection-color: {pal.accent_text};
+        }}
+
+        QHeaderView::section {{
+            background-color: {pal.bg_secondary};
+            color: {pal.text_secondary};
+            border: none;
+            border-bottom: 1px solid {pal.border};
+            padding: 6px 8px;
+            font-weight: 600;
         }}
 
         QListWidget::item {{
@@ -839,6 +1021,29 @@ class ThemeManager(QObject):
         QListWidget::item:selected {{
             background-color: {pal.accent};
             color: {pal.accent_text};
+        }}
+
+        QCheckBox {{
+            color: {pal.text_primary};
+            spacing: 6px;
+        }}
+
+        QMenu {{
+            background-color: {pal.card_bg};
+            color: {pal.text_primary};
+            border: 1px solid {pal.border};
+            padding: 4px;
+        }}
+
+        QMenu::item:selected {{
+            background-color: {pal.accent};
+            color: {pal.accent_text};
+        }}
+
+        QToolTip {{
+            background-color: {pal.card_bg};
+            color: {pal.text_primary};
+            border: 1px solid {pal.border};
         }}
 
         QLabel#StatusPill {{
@@ -863,5 +1068,25 @@ class ThemeManager(QObject):
             height: 14px;
             margin: -4px 0;
             border-radius: 7px;
+        }}
+
+        QScrollBar:vertical, QScrollBar:horizontal {{
+            background: {pal.bg_secondary};
+            border: none;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+        }}
+
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
+            background: {pal.border};
+            border-radius: 5px;
+            min-height: 24px;
+            min-width: 24px;
+        }}
+
+        QScrollBar::add-line, QScrollBar::sub-line {{
+            width: 0px;
+            height: 0px;
         }}
         """
