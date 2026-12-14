@@ -603,6 +603,10 @@ class EbookReaderModule(BaseModuleScreen):
         self._bookmarks: list[int] = []
         self._highlight_undo_stack: list[tuple[str, dict[str, Any]]] = []
         self._annotation_undo_stack: list[tuple[str, str, dict[str, Any]]] = []
+        self._save_lock = threading.Lock()
+        self._save_seq = 0
+        self._latest_written_seq = 0
+        self._dirty_since_load = False
 
         self._bw_btn: QPushButton | None = None
         self._sepia_btn: QPushButton | None = None
@@ -822,6 +826,7 @@ class EbookReaderModule(BaseModuleScreen):
         self._bookmarks.clear()
         self._highlight_undo_stack.clear()
         self._annotation_undo_stack.clear()
+        self._dirty_since_load = False
 
         total = max(1, len(doc))
         self._page_spin.blockSignals(True)
@@ -1109,7 +1114,7 @@ class EbookReaderModule(BaseModuleScreen):
             )
 
         def _apply(row: dict[str, Any] | None) -> None:
-            if not row or file_key != self._current_file:
+            if not row or file_key != self._current_file or self._dirty_since_load:
                 return
             try:
                 ann = json.loads(row.get("annotations_json") or "{}")
@@ -1126,40 +1131,64 @@ class EbookReaderModule(BaseModuleScreen):
 
         submit_task(_query, on_success=_apply)
 
-    def _save_book_state_async(self) -> None:
-        file_key = self._current_file
-        title = self._current_title
-        page = self._current_page
-        zoom = self._zoom
-        mode = self._reading_mode
-        ann_json = json.dumps(
-            {
-                "highlights": self._highlights,
-                "inks": self._inks,
-                "comments": self._comments,
-            }
+    def _build_state_params(self) -> tuple[Any, ...]:
+        return (
+            self._current_file,
+            self._current_title,
+            self._current_page,
+            self._zoom,
+            self._reading_mode,
+            json.dumps(
+                {
+                    "highlights": self._highlights,
+                    "inks": self._inks,
+                    "comments": self._comments,
+                }
+            ),
+            json.dumps(self._bookmarks),
+            datetime.now(timezone.utc).isoformat(),
         )
-        bm_json = json.dumps(self._bookmarks)
-        now = datetime.now(timezone.utc).isoformat()
 
-        submit_task(
-            self.db.execute,
-            """
-            INSERT INTO ebook_progress (file_path, title, scroll_pos, current_page, zoom, reading_mode, font_size, annotations_json, bookmarks_json, updated_at)
-            VALUES (?, ?, 0, ?, ?, ?, 15, ?, ?, ?)
-            ON CONFLICT(file_path) DO UPDATE SET
-                title = excluded.title,
-                current_page = excluded.current_page,
-                zoom = excluded.zoom,
-                reading_mode = excluded.reading_mode,
-                annotations_json = excluded.annotations_json,
-                bookmarks_json = excluded.bookmarks_json,
-                updated_at = excluded.updated_at
-            """,
-            (file_key, title, page, zoom, mode, ann_json, bm_json, now),
-        )
+    def _write_book_state(self, seq: int, params: tuple[Any, ...]) -> None:
+        with self._save_lock:
+            if seq < self._latest_written_seq:
+                return
+            self.db.execute(
+                """
+                INSERT INTO ebook_progress (file_path, title, scroll_pos, current_page, zoom, reading_mode, font_size, annotations_json, bookmarks_json, updated_at)
+                VALUES (?, ?, 0, ?, ?, ?, 15, ?, ?, ?)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    title = excluded.title,
+                    current_page = excluded.current_page,
+                    zoom = excluded.zoom,
+                    reading_mode = excluded.reading_mode,
+                    annotations_json = excluded.annotations_json,
+                    bookmarks_json = excluded.bookmarks_json,
+                    updated_at = excluded.updated_at
+                """,
+                params,
+            )
+            self._latest_written_seq = seq
+
+    def _save_book_state_async(self) -> None:
+        self._dirty_since_load = True
+        with self._save_lock:
+            self._save_seq += 1
+            seq = self._save_seq
+        params = self._build_state_params()
+        submit_task(self._write_book_state, seq, params)
+
+    def _save_book_state_sync(self) -> None:
+        if not self._dirty_since_load:
+            return
+        with self._save_lock:
+            self._save_seq += 1
+            seq = self._save_seq
+        params = self._build_state_params()
+        self._write_book_state(seq, params)
 
     def shutdown(self) -> None:
+        self._save_book_state_sync()
         if self._doc is not None:
             self._doc.close()
             self._doc = None
