@@ -1,0 +1,19 @@
+[project]
+name = "windows-smartdesk"
+version = "0.1.0"
+description = "SmartDesk - Unified 6-in-1 Windows 11 Desktop Productivity Suite"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6>=6.8.0",
+    "Pillow>=10.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
