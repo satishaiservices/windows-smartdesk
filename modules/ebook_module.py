@@ -1,0 +1,1146 @@
+"""Ebook Reader module with PyMuPDF rendering, Office parsers, markup tools, and 120K dictionary."""
+
+from __future__ import annotations
+
+import html
+import io
+import json
+import re
+import sqlite3
+import ssl
+import urllib.parse
+import urllib.request
+import zlib
+from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import certifi
+import docx
+import numpy as np
+import openpyxl
+import pptx
+import pymupdf
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.database import DatabaseManager
+from core.theme_manager import ThemePalette
+from core.workers import submit_task
+from modules.base import BaseModuleScreen
+
+
+DICTIONARY_DB_PATH = Path(__file__).resolve().parent.parent / "assets" / "dictionary_120k.db"
+MAX_PAGE_CACHE = 16
+
+HIGHLIGHT_COLORS: list[tuple[str, str]] = [
+    ("Yellow", "#FFF176"),
+    ("Green", "#A5D6A7"),
+    ("Cyan", "#80DEEA"),
+    ("Pink", "#F48FB1"),
+    ("Orange", "#FFCC80"),
+]
+
+INK_COLORS: list[tuple[str, str]] = [
+    ("Ink Black", "#1F2937"),
+    ("Crimson", "#DC2626"),
+    ("Cobalt", "#2563EB"),
+    ("Emerald", "#059669"),
+    ("Amber", "#D97706"),
+]
+
+WELCOME_HTML = """
+<h1>Welcome to SmartDesk Ebook Reader</h1>
+<p>Open any <b>PDF</b>, <b>EPUB</b>, <b>DOCX</b>, <b>XLSX</b>, <b>PPTX</b>, <b>TXT</b>, or <b>Markdown</b> file using <b>Open Book</b>.</p>
+<h2>Key Features</h2>
+<ul>
+  <li><b>B&amp;W</b> and <b>Sepia</b> reading modes in the top bar alongside Day / Night / Auto.</li>
+  <li><b>Markup Toolbar</b>: 5 translucent highlighter colors, Pen, Pencil, Eraser, Notes, Bookmarks, and PDF Export.</li>
+  <li><b>120,000+ Word Offline Dictionary</b>: Double-click any word on a page (or search below) for instant definitions with silent online fallback.</li>
+</ul>
+<p>Try double-clicking words such as <i>ephemeral</i>, <i>serendipity</i>, <i>architecture</i>, or <i>luminous</i> to preview the offline dictionary card.</p>
+"""
+
+
+def _hex_to_rgb_tuple(hex_color: str) -> tuple[float, float, float]:
+    c = QColor(hex_color)
+    return (c.redF(), c.greenF(), c.blueF())
+
+
+def _render_html_to_pdf_bytes(html_body: str, title: str = "Document") -> bytes:
+    """Convert clean HTML content into a paginated multi-page PDF byte stream via PyMuPDF Story."""
+    wrapped_html = f"""
+    <html>
+      <head>
+        <style>
+          body {{ font-family: sans-serif; font-size: 12pt; line-height: 1.5; color: #1a1a1a; }}
+          h1 {{ font-size: 18pt; margin-bottom: 10pt; }}
+          h2 {{ font-size: 14pt; margin-top: 14pt; margin-bottom: 6pt; }}
+          table {{ border-collapse: collapse; width: 100%; margin: 8pt 0; font-size: 10pt; }}
+          th, td {{ border: 1px solid #999; padding: 4pt 6pt; text-align: left; }}
+          th {{ background: #efefef; }}
+          p, li {{ margin-bottom: 6pt; }}
+        </style>
+      </head>
+      <body>{html_body}</body>
+    </html>
+    """
+    story = pymupdf.Story(html=wrapped_html)
+    mediabox = pymupdf.paper_rect("a4")
+    where = mediabox + (46, 46, -46, -46)
+
+    buf = io.BytesIO()
+    writer = pymupdf.DocumentWriter(buf)
+    more = True
+    while more:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev, None)
+        writer.end_page()
+    writer.close()
+    return buf.getvalue()
+
+
+def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
+    """Parse DOCX, XLSX, PPTX, TXT, or MD natively and convert into paginated PDF bytes."""
+    ext = file_path.suffix.lower()
+    if ext == ".docx":
+        doc = docx.Document(str(file_path))
+        parts: list[str] = []
+        for para in doc.paragraphs:
+            txt = html.escape(para.text.strip())
+            if not txt:
+                continue
+            style_name = (para.style.name or "").lower() if para.style else ""
+            if "heading 1" in style_name:
+                parts.append(f"<h1>{txt}</h1>")
+            elif "heading" in style_name:
+                parts.append(f"<h2>{txt}</h2>")
+            else:
+                parts.append(f"<p>{txt}</p>")
+        for table in doc.tables:
+            parts.append("<table>")
+            for r_idx, row in enumerate(table.rows):
+                tag = "th" if r_idx == 0 else "td"
+                cells = "".join(f"<{tag}>{html.escape(c.text.strip())}</{tag}>" for c in row.cells)
+                parts.append(f"<tr>{cells}</tr>")
+            parts.append("</table>")
+        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty document)</p>", file_path.stem)
+
+    if ext in (".xlsx", ".xlsm"):
+        wb = openpyxl.load_workbook(str(file_path), data_only=True, read_only=True)
+        parts = []
+        try:
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                parts.append(f"<h2>Sheet: {html.escape(sheet_name)}</h2><table>")
+                row_count = 0
+                for row in ws.iter_rows(values_only=True):
+                    if not any(v is not None for v in row):
+                        continue
+                    tag = "th" if row_count == 0 else "td"
+                    cells = "".join(
+                        f"<{tag}>{html.escape(str(v) if v is not None else '')}</{tag}>"
+                        for v in row[:12]
+                    )
+                    parts.append(f"<tr>{cells}</tr>")
+                    row_count += 1
+                    if row_count >= 250:
+                        break
+                parts.append("</table>")
+        finally:
+            wb.close()
+        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty workbook)</p>", file_path.stem)
+
+    if ext == ".pptx":
+        prs = pptx.Presentation(str(file_path))
+        parts = []
+        for idx, slide in enumerate(prs.slides, start=1):
+            parts.append(f"<h2>Slide {idx}</h2>")
+            for shape in slide.shapes:
+                if getattr(shape, "has_text_frame", False):
+                    for para in shape.text_frame.paragraphs:
+                        txt = html.escape(para.text.strip())
+                        if txt:
+                            parts.append(f"<p>{txt}</p>")
+                if getattr(shape, "has_table", False):
+                    parts.append("<table>")
+                    for r_idx, row in enumerate(shape.table.rows):
+                        tag = "th" if r_idx == 0 else "td"
+                        cells = "".join(f"<{tag}>{html.escape(c.text.strip())}</{tag}>" for c in row.cells)
+                        parts.append(f"<tr>{cells}</tr>")
+                    parts.append("</table>")
+        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty presentation)</p>", file_path.stem)
+
+    # Plain text / Markdown
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    lines = [f"<p>{html.escape(line)}</p>" if line.strip() else "<br/>" for line in raw.splitlines()]
+    return _render_html_to_pdf_bytes("\n".join(lines) or "<p>(Empty file)</p>", file_path.stem)
+
+
+class OfflineDictionaryService:
+    """Fast 120K+ SQLite offline dictionary with silent dictionaryapi.dev fallback."""
+
+    def __init__(
+        self,
+        db_path: Path = DICTIONARY_DB_PATH,
+        opener: Callable[..., Any] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self._opener = opener or urllib.request.urlopen
+        self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+
+    @staticmethod
+    def normalize_word(raw: str) -> str:
+        return re.sub(r"^[^a-zA-Z]+|[^a-zA-Z]+$", "", raw).lower().strip()
+
+    def lookup_offline(self, word: str) -> dict[str, str] | None:
+        clean = self.normalize_word(word)
+        if not clean or not self.db_path.exists():
+            return None
+
+        candidates = [clean]
+        if clean.endswith("ies") and len(clean) > 4:
+            candidates.append(clean[:-3] + "y")
+        if clean.endswith("es") and len(clean) > 3:
+            candidates.append(clean[:-2])
+        if clean.endswith("s") and len(clean) > 3:
+            candidates.append(clean[:-1])
+        if clean.endswith("ed") and len(clean) > 4:
+            candidates.extend([clean[:-2], clean[:-1]])
+        if clean.endswith("ing") and len(clean) > 5:
+            candidates.extend([clean[:-3], clean[:-3] + "e"])
+
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            for cand in candidates:
+                row = conn.execute(
+                    "SELECT headword, pos, def_zlib FROM entries WHERE word = ?",
+                    (cand,),
+                ).fetchone()
+                if row:
+                    definition = zlib.decompress(row[2]).decode("utf-8")
+                    return {
+                        "word": str(row[0]),
+                        "pos": str(row[1]),
+                        "definition": definition,
+                        "source": "Offline 120K",
+                    }
+        finally:
+            conn.close()
+        return None
+
+    def lookup_online(self, word: str) -> dict[str, str] | None:
+        clean = self.normalize_word(word)
+        if not clean:
+            return None
+        url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{urllib.parse.quote(clean)}"
+        req = urllib.request.Request(url, headers={"User-Agent": "SmartDesk-Dictionary/1.0"})
+        with self._opener(req, context=self._ssl_ctx, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, list) or not payload:
+            return None
+        entry = payload[0]
+        meanings = entry.get("meanings") or []
+        defs: list[str] = []
+        primary_pos = ""
+        for m in meanings[:3]:
+            pos = str(m.get("partOfSpeech") or "")
+            if not primary_pos:
+                primary_pos = pos
+            for d in (m.get("definitions") or [])[:2]:
+                txt = str(d.get("definition") or "").strip()
+                if txt:
+                    defs.append(f"({pos}) {txt}" if pos else txt)
+        if not defs:
+            return None
+        return {
+            "word": str(entry.get("word") or clean),
+            "pos": primary_pos or "entry",
+            "definition": "; ".join(defs),
+            "source": "Online Fallback",
+        }
+
+    def lookup(self, word: str) -> dict[str, str] | None:
+        offline = self.lookup_offline(word)
+        if offline is not None:
+            return offline
+        try:
+            return self.lookup_online(word)
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def apply_reading_tint(qimg: QImage, reading_mode: str, night_mode: bool = False) -> QImage:
+    """Apply crisp B&W, warm Sepia (#F4ECD8 / #3B2F2F), or subtle Night tint via numpy."""
+    if reading_mode == "Standard" and not night_mode:
+        return qimg
+
+    rgb_img = qimg.convertToFormat(QImage.Format.Format_RGB888)
+    w, h = rgb_img.width(), rgb_img.height()
+    bpl = rgb_img.bytesPerLine()
+    ptr = rgb_img.bits()
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=h * bpl).reshape((h, bpl))
+    pixels = arr[:, : w * 3].reshape((h, w, 3)).astype(np.float32) / 255.0
+
+    # Perceived luminance in [0, 1] where 0=black ink, 1=white paper
+    lum = 0.299 * pixels[:, :, 0] + 0.587 * pixels[:, :, 1] + 0.114 * pixels[:, :, 2]
+
+    if reading_mode == "B&W":
+        # Crisp high-contrast black (#000000) on pure white (#FFFFFF)
+        bw = np.clip((lum - 0.5) * 1.45 + 0.5, 0.0, 1.0)
+        out_rgb = np.stack([bw, bw, bw], axis=-1)
+    elif reading_mode == "Sepia":
+        # Warm paper #F4ECD8 (244, 236, 216) with #3B2F2F (59, 47, 47) ink
+        ink = np.array([59.0 / 255.0, 47.0 / 255.0, 47.0 / 255.0], dtype=np.float32)
+        paper = np.array([244.0 / 255.0, 236.0 / 255.0, 216.0 / 255.0], dtype=np.float32)
+        out_rgb = ink + lum[:, :, None] * (paper - ink)
+    else:
+        # Global Night theme when Standard reading mode is active
+        ink = np.array([235.0 / 255.0, 226.0 / 255.0, 212.0 / 255.0], dtype=np.float32)
+        paper = np.array([30.0 / 255.0, 24.0 / 255.0, 20.0 / 255.0], dtype=np.float32)
+        out_rgb = ink + lum[:, :, None] * (paper - ink)
+
+    out_u8 = np.clip(out_rgb * 255.0, 0, 255).astype(np.uint8)
+    result = QImage(out_u8.tobytes(), w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    return result
+
+
+class AnnotatedPageCanvas(QWidget):
+    """Interactive page surface supporting word lookup, highlights, pen/pencil ink, and comments."""
+
+    word_double_clicked = Signal(float, float)
+    highlight_added = Signal(dict)
+    ink_stroke_added = Signal(dict)
+    comment_requested = Signal(float, float)
+    erase_requested = Signal(float, float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pixmap: QPixmap | None = None
+        self._scale = 1.0
+        self._tool = "Select"  # "Select" | "Highlight" | "Pen" | "Pencil" | "Comment" | "Eraser"
+        self._highlight_color = HIGHLIGHT_COLORS[0][1]
+        self._ink_color = INK_COLORS[0][1]
+        self._stroke_width = 3
+
+        self._page_highlights: list[dict[str, Any]] = []
+        self._page_inks: list[dict[str, Any]] = []
+        self._page_comments: list[dict[str, Any]] = []
+
+        self._dragging = False
+        self._drag_start = QPointF()
+        self._drag_end = QPointF()
+        self._active_points: list[tuple[float, float]] = []
+
+    def set_page_pixmap(self, pixmap: QPixmap, scale: float) -> None:
+        self._pixmap = pixmap
+        self._scale = max(0.1, scale)
+        self.setFixedSize(pixmap.size())
+        self.update()
+
+    def set_annotations(
+        self,
+        highlights: list[dict[str, Any]],
+        inks: list[dict[str, Any]],
+        comments: list[dict[str, Any]],
+    ) -> None:
+        self._page_highlights = highlights
+        self._page_inks = inks
+        self._page_comments = comments
+        self.update()
+
+    def set_tool(self, tool: str) -> None:
+        self._tool = tool
+
+    def set_highlight_color(self, hex_color: str) -> None:
+        self._highlight_color = hex_color
+
+    def set_ink_color(self, hex_color: str) -> None:
+        self._ink_color = hex_color
+
+    def set_stroke_width(self, width: int) -> None:
+        self._stroke_width = max(1, min(14, width))
+
+    def _to_pdf_coords(self, pt: QPointF) -> tuple[float, float]:
+        return (pt.x() / self._scale, pt.y() / self._scale)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if self._tool == "Select" and event.button() == Qt.MouseButton.LeftButton:
+            px, py = self._to_pdf_coords(event.position())
+            self.word_double_clicked.emit(px, py)
+        super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        pt = event.position()
+        px, py = self._to_pdf_coords(pt)
+        if self._tool == "Comment":
+            self.comment_requested.emit(px, py)
+            return
+        if self._tool == "Eraser":
+            self.erase_requested.emit(px, py)
+            return
+        if self._tool in ("Highlight", "Pen", "Pencil"):
+            self._dragging = True
+            self._drag_start = pt
+            self._drag_end = pt
+            self._active_points = [(px, py)]
+            self.update()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._dragging:
+            return
+        pt = event.position()
+        self._drag_end = pt
+        if self._tool in ("Pen", "Pencil"):
+            self._active_points.append(self._to_pdf_coords(pt))
+        elif self._tool == "Eraser":
+            px, py = self._to_pdf_coords(pt)
+            self.erase_requested.emit(px, py)
+        self.update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if not self._dragging or event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._dragging = False
+        self._drag_end = event.position()
+
+        if self._tool == "Highlight":
+            x0, y0 = self._to_pdf_coords(self._drag_start)
+            x1, y1 = self._to_pdf_coords(self._drag_end)
+            rect = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+            if (rect[2] - rect[0]) > 4 and (rect[3] - rect[1]) > 4:
+                self.highlight_added.emit({"rect": rect, "color": self._highlight_color})
+        elif self._tool in ("Pen", "Pencil"):
+            if len(self._active_points) >= 2:
+                self.ink_stroke_added.emit(
+                    {
+                        "tool": self._tool,
+                        "points": list(self._active_points),
+                        "color": self._ink_color,
+                        "width": self._stroke_width,
+                    }
+                )
+        self._active_points.clear()
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._pixmap is not None:
+            p.drawPixmap(0, 0, self._pixmap)
+
+        # Saved highlights
+        for hl in self._page_highlights:
+            x0, y0, x1, y1 = hl["rect"]
+            col = QColor(hl["color"])
+            col.setAlpha(105)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRect(QRectF(x0 * self._scale, y0 * self._scale, (x1 - x0) * self._scale, (y1 - y0) * self._scale))
+
+        # Active drag highlight preview
+        if self._dragging and self._tool == "Highlight":
+            col = QColor(self._highlight_color)
+            col.setAlpha(105)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRect(QRectF(self._drag_start, self._drag_end).normalized())
+
+        # Saved pen & pencil strokes
+        for stroke in self._page_inks:
+            pts = stroke.get("points", [])
+            if len(pts) < 2:
+                continue
+            col = QColor(stroke["color"])
+            if stroke.get("tool") == "Pencil":
+                col.setAlpha(170)
+            pen = QPen(
+                col,
+                max(1.0, float(stroke.get("width", 2)) * self._scale),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            for i in range(len(pts) - 1):
+                p.drawLine(
+                    QPointF(pts[i][0] * self._scale, pts[i][1] * self._scale),
+                    QPointF(pts[i + 1][0] * self._scale, pts[i + 1][1] * self._scale),
+                )
+
+        # Active stroke preview
+        if self._dragging and self._tool in ("Pen", "Pencil") and len(self._active_points) >= 2:
+            col = QColor(self._ink_color)
+            if self._tool == "Pencil":
+                col.setAlpha(170)
+            p.setPen(QPen(col, max(1.0, self._stroke_width * self._scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for i in range(len(self._active_points) - 1):
+                p.drawLine(
+                    QPointF(self._active_points[i][0] * self._scale, self._active_points[i][1] * self._scale),
+                    QPointF(self._active_points[i + 1][0] * self._scale, self._active_points[i + 1][1] * self._scale),
+                )
+
+        # Comments / sticky markers
+        for note in self._page_comments:
+            nx = float(note["x"]) * self._scale
+            ny = float(note["y"]) * self._scale
+            p.setPen(QPen(QColor("#B7791F"), 1.5))
+            p.setBrush(QColor("#FFF3BF"))
+            p.drawRoundedRect(QRectF(nx - 8, ny - 8, 20, 20), 5, 5)
+            p.setPen(QColor("#5C3A21"))
+            p.drawText(QRectF(nx - 8, ny - 8, 20, 20), Qt.AlignmentFlag.AlignCenter, "N")
+
+
+class DictionaryCard(QFrame):
+    """Floating offline/online dictionary card displaying headword, POS, and definition."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PanelSurface")
+        self.setMaximumHeight(150)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        self._word_lbl = QLabel("")
+        self._word_lbl.setStyleSheet("font-size: 15px; font-weight: 700;")
+        self._pos_lbl = QLabel("")
+        self._pos_lbl.setObjectName("StatusPill")
+        self._src_lbl = QLabel("")
+        self._src_lbl.setObjectName("MutedLabel")
+        close_btn = QPushButton("×")
+        close_btn.setFixedSize(24, 24)
+        close_btn.clicked.connect(self.hide)
+        hdr.addWidget(self._word_lbl)
+        hdr.addWidget(self._pos_lbl)
+        hdr.addStretch(1)
+        hdr.addWidget(self._src_lbl)
+        hdr.addWidget(close_btn)
+        layout.addLayout(hdr)
+
+        self._def_lbl = QLabel("")
+        self._def_lbl.setWordWrap(True)
+        layout.addWidget(self._def_lbl)
+        self.hide()
+
+    def show_result(self, entry: dict[str, str]) -> None:
+        self._word_lbl.setText(entry.get("word", ""))
+        self._pos_lbl.setText(entry.get("pos", ""))
+        self._src_lbl.setText(entry.get("source", ""))
+        self._def_lbl.setText(entry.get("definition", ""))
+        self.show()
+
+    def show_not_found(self, word: str) -> None:
+        self._word_lbl.setText(word)
+        self._pos_lbl.setText("not found")
+        self._src_lbl.setText("Offline + Online")
+        self._def_lbl.setText("No definition found in the 120K offline dictionary or online fallback.")
+        self.show()
+
+
+class EbookReaderModule(BaseModuleScreen):
+    """Multi-format Ebook Reader (PDF/EPUB/DOCX/XLSX/PPTX) with markup, PDF export & 120K dictionary."""
+
+    module_id = "ebook"
+    title = "Ebook Reader"
+    subtitle = "Fast PyMuPDF & Office reader with B&W/Sepia modes, markup & 120K dictionary"
+    icon_name = "ebook"
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        dictionary: OfflineDictionaryService | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(db, parent)
+        self.dictionary = dictionary or OfflineDictionaryService()
+
+        self._doc: pymupdf.Document | None = None
+        self._current_file = "builtin://welcome"
+        self._current_title = "SmartDesk Quick Guide"
+        self._current_page = 0
+        self._zoom = 1.25
+        self._reading_mode = "Standard"  # "Standard" | "B&W" | "Sepia"
+        self._night_variant = False
+
+        self._page_cache: OrderedDict[tuple[int, int, str, bool], QPixmap] = OrderedDict()
+        self._highlights: dict[str, list[dict[str, Any]]] = {}
+        self._inks: dict[str, list[dict[str, Any]]] = {}
+        self._comments: dict[str, list[dict[str, Any]]] = {}
+        self._bookmarks: list[int] = []
+        self._highlight_undo_stack: list[tuple[str, dict[str, Any]]] = []
+        self._annotation_undo_stack: list[tuple[str, str, dict[str, Any]]] = []
+
+        self._bw_btn: QPushButton | None = None
+        self._sepia_btn: QPushButton | None = None
+        self._tool_buttons: dict[str, QPushButton] = {}
+
+        self._build_ui()
+        self._open_builtin_welcome()
+
+    def create_action_controls(self) -> list[QWidget]:
+        open_btn = QPushButton("Open Book")
+        open_btn.clicked.connect(self.prompt_open_book)
+
+        export_btn = QPushButton("Export Annotated Copy")
+        export_btn.setObjectName("AccentButton")
+        export_btn.clicked.connect(self.prompt_export_annotated_pdf)
+
+        zoom_out = QPushButton("-")
+        zoom_out.setFixedWidth(32)
+        zoom_out.clicked.connect(lambda _c=False: self.adjust_zoom(-0.15))
+
+        zoom_in = QPushButton("+")
+        zoom_in.setFixedWidth(32)
+        zoom_in.clicked.connect(lambda _c=False: self.adjust_zoom(0.15))
+
+        return [open_btn, export_btn, zoom_out, zoom_in]
+
+    def create_reading_mode_controls(self) -> list[QWidget]:
+        """Exclusive B&W and Sepia toggles placed next to [Day | Night | Auto]."""
+        bw_btn = QPushButton("B&W")
+        bw_btn.setObjectName("EbookModeBW")
+        bw_btn.setCheckable(True)
+        bw_btn.setChecked(self._reading_mode == "B&W")
+        bw_btn.clicked.connect(lambda checked: self.set_reading_mode("B&W" if checked else "Standard"))
+
+        sepia_btn = QPushButton("Sepia")
+        sepia_btn.setObjectName("EbookModeSepia")
+        sepia_btn.setCheckable(True)
+        sepia_btn.setChecked(self._reading_mode == "Sepia")
+        sepia_btn.clicked.connect(lambda checked: self.set_reading_mode("Sepia" if checked else "Standard"))
+
+        self._bw_btn = bw_btn
+        self._sepia_btn = sepia_btn
+        return [bw_btn, sepia_btn]
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 12)
+        root.setSpacing(10)
+
+        # Annotation & Navigation Toolbar (strictly inside Ebook module)
+        toolbar = QFrame()
+        toolbar.setObjectName("PanelSurface")
+        tb = QHBoxLayout(toolbar)
+        tb.setContentsMargins(10, 6, 10, 6)
+        tb.setSpacing(6)
+
+        for tool_name in ("Select", "Highlight", "Pen", "Pencil", "Comment", "Eraser"):
+            btn = QPushButton(tool_name)
+            btn.setCheckable(True)
+            btn.setChecked(tool_name == "Select")
+            btn.clicked.connect(lambda _c=False, t=tool_name: self._select_tool(t))
+            self._tool_buttons[tool_name] = btn
+            tb.addWidget(btn)
+
+        self._hl_color_combo = QComboBox()
+        self._hl_color_combo.setMinimumWidth(90)
+        for cname, chex in HIGHLIGHT_COLORS:
+            self._hl_color_combo.addItem(cname, userData=chex)
+        self._hl_color_combo.currentIndexChanged.connect(
+            lambda idx: self._canvas.set_highlight_color(self._hl_color_combo.itemData(idx))
+        )
+        tb.addWidget(self._hl_color_combo)
+
+        self._ink_color_combo = QComboBox()
+        self._ink_color_combo.setMinimumWidth(95)
+        for cname, chex in INK_COLORS:
+            self._ink_color_combo.addItem(cname, userData=chex)
+        self._ink_color_combo.currentIndexChanged.connect(
+            lambda idx: self._canvas.set_ink_color(self._ink_color_combo.itemData(idx))
+        )
+        tb.addWidget(self._ink_color_combo)
+
+        self._thickness_spin = QSpinBox()
+        self._thickness_spin.setRange(1, 12)
+        self._thickness_spin.setValue(3)
+        self._thickness_spin.setPrefix("px ")
+        self._thickness_spin.valueChanged.connect(lambda v: self._canvas.set_stroke_width(v))
+        tb.addWidget(self._thickness_spin)
+
+        undo_hl_btn = QPushButton("Undo Highlight")
+        undo_hl_btn.clicked.connect(self.undo_last_highlight)
+        undo_ann_btn = QPushButton("Undo Annotation")
+        undo_ann_btn.clicked.connect(self.undo_last_annotation)
+        tb.addWidget(undo_hl_btn)
+        tb.addWidget(undo_ann_btn)
+
+        tb.addStretch(1)
+
+        # Quick Dictionary lookup box
+        self._dict_input = QLineEdit()
+        self._dict_input.setObjectName("EbookDictSearchInput")
+        self._dict_input.setPlaceholderText("Define word...")
+        self._dict_input.setFixedWidth(130)
+        self._dict_input.returnPressed.connect(lambda: self.lookup_word(self._dict_input.text()))
+        tb.addWidget(self._dict_input)
+        root.addWidget(toolbar)
+
+        # Page navigation & Bookmark bar
+        nav_bar = QHBoxLayout()
+        self._book_title_lbl = QLabel(self._current_title)
+        self._book_title_lbl.setObjectName("SecondaryLabel")
+
+        prev_btn = QPushButton("< Prev")
+        prev_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page - 1))
+        next_btn = QPushButton("Next >")
+        next_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page + 1))
+
+        self._page_spin = QSpinBox()
+        self._page_spin.setMinimum(1)
+        self._page_spin.setMaximum(1)
+        self._page_spin.valueChanged.connect(lambda v: self.go_to_page(v - 1))
+        self._page_count_lbl = QLabel("/ 1")
+        self._page_count_lbl.setObjectName("MutedLabel")
+
+        self._bookmark_btn = QPushButton("☆ Bookmark")
+        self._bookmark_btn.clicked.connect(self.toggle_bookmark)
+        self._bookmark_combo = QComboBox()
+        self._bookmark_combo.setMinimumWidth(130)
+        self._bookmark_combo.activated.connect(self._jump_to_selected_bookmark)
+
+        nav_bar.addWidget(self._book_title_lbl, 1)
+        nav_bar.addWidget(self._bookmark_btn)
+        nav_bar.addWidget(self._bookmark_combo)
+        nav_bar.addSpacing(12)
+        nav_bar.addWidget(prev_btn)
+        nav_bar.addWidget(self._page_spin)
+        nav_bar.addWidget(self._page_count_lbl)
+        nav_bar.addWidget(next_btn)
+        root.addLayout(nav_bar)
+
+        # Scrollable Page Canvas
+        self._scroll_area = QScrollArea()
+        self._scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._scroll_area.setWidgetResizable(False)
+
+        self._canvas = AnnotatedPageCanvas()
+        self._canvas.word_double_clicked.connect(self._on_page_word_double_clicked)
+        self._canvas.highlight_added.connect(self._on_highlight_added)
+        self._canvas.ink_stroke_added.connect(self._on_ink_stroke_added)
+        self._canvas.comment_requested.connect(self._on_comment_requested)
+        self._canvas.erase_requested.connect(self._on_erase_requested)
+        self._scroll_area.setWidget(self._canvas)
+        root.addWidget(self._scroll_area, 1)
+
+        # Floating Dictionary Card
+        self._dict_card = DictionaryCard()
+        root.addWidget(self._dict_card)
+
+    def _select_tool(self, tool_name: str) -> None:
+        for name, btn in self._tool_buttons.items():
+            btn.setChecked(name == tool_name)
+        self._canvas.set_tool(tool_name)
+
+    def _open_builtin_welcome(self) -> None:
+        pdf_bytes = _render_html_to_pdf_bytes(WELCOME_HTML, "Welcome")
+        self._open_pdf_bytes("builtin://welcome", "SmartDesk Quick Guide", pdf_bytes)
+
+    def prompt_open_book(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Ebook or Document",
+            "",
+            "Supported Files (*.pdf *.epub *.docx *.xlsx *.xlsm *.pptx *.txt *.md);;All Files (*.*)",
+        )
+        if path_str:
+            self.load_file(Path(path_str))
+
+    def load_file(self, file_path: Path) -> None:
+        ext = file_path.suffix.lower()
+        self._book_title_lbl.setText(f"Loading {file_path.name}...")
+
+        def _load() -> tuple[str, str, bytes | None]:
+            if ext in (".pdf", ".epub"):
+                return str(file_path), file_path.name, None
+            pdf_bytes = convert_office_or_text_to_pdf_bytes(file_path)
+            return str(file_path), file_path.name, pdf_bytes
+
+        def _done(res: tuple[str, str, bytes | None]) -> None:
+            path_s, title, pdf_bytes = res
+            if pdf_bytes is None:
+                doc = pymupdf.open(path_s)
+                self._attach_document(path_s, title, doc)
+            else:
+                self._open_pdf_bytes(path_s, title, pdf_bytes)
+
+        submit_task(_load, on_success=_done)
+
+    def _open_pdf_bytes(self, file_key: str, title: str, pdf_bytes: bytes) -> None:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        self._attach_document(file_key, title, doc)
+
+    def _attach_document(self, file_key: str, title: str, doc: pymupdf.Document) -> None:
+        if self._doc is not None:
+            self._doc.close()
+        self._doc = doc
+        self._current_file = file_key
+        self._current_title = title
+        self._book_title_lbl.setText(title)
+        self._page_cache.clear()
+        self._highlights.clear()
+        self._inks.clear()
+        self._comments.clear()
+        self._bookmarks.clear()
+        self._highlight_undo_stack.clear()
+        self._annotation_undo_stack.clear()
+
+        total = max(1, len(doc))
+        self._page_spin.blockSignals(True)
+        self._page_spin.setMaximum(total)
+        self._page_spin.setValue(1)
+        self._page_spin.blockSignals(False)
+        self._page_count_lbl.setText(f"/ {total}")
+        self._current_page = 0
+
+        self._load_book_state_async()
+        self._render_current_page()
+
+    @property
+    def reading_mode(self) -> str:
+        return self._reading_mode
+
+    def set_reading_mode(self, mode: str) -> None:
+        if mode not in ("Standard", "B&W", "Sepia"):
+            mode = "Standard"
+        self._reading_mode = mode
+        if self._bw_btn is not None:
+            self._bw_btn.blockSignals(True)
+            self._bw_btn.setChecked(mode == "B&W")
+            self._bw_btn.blockSignals(False)
+        if self._sepia_btn is not None:
+            self._sepia_btn.blockSignals(True)
+            self._sepia_btn.setChecked(mode == "Sepia")
+            self._sepia_btn.blockSignals(False)
+
+        self._page_cache.clear()
+        self._render_current_page()
+        self._save_book_state_async()
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        is_dark = QColor(palette.bg_primary).lightness() < 128
+        if is_dark != self._night_variant:
+            self._night_variant = is_dark
+            self._page_cache.clear()
+            self._render_current_page()
+
+    def adjust_zoom(self, delta: float) -> None:
+        self._zoom = max(0.6, min(3.0, round(self._zoom + delta, 2)))
+        self._page_cache.clear()
+        self._render_current_page()
+        self._save_book_state_async()
+
+    def go_to_page(self, page_idx: int) -> None:
+        if self._doc is None or len(self._doc) == 0:
+            return
+        clamped = max(0, min(len(self._doc) - 1, page_idx))
+        if clamped == self._current_page and self._canvas._pixmap is not None:
+            return
+        self._current_page = clamped
+        self._page_spin.blockSignals(True)
+        self._page_spin.setValue(clamped + 1)
+        self._page_spin.blockSignals(False)
+        self._render_current_page()
+        self._update_bookmark_ui()
+        self._save_book_state_async()
+
+    def _render_current_page(self) -> None:
+        if self._doc is None or len(self._doc) == 0:
+            return
+        zoom_bucket = int(round(self._zoom * 100))
+        cache_key = (self._current_page, zoom_bucket, self._reading_mode, self._night_variant)
+        pixmap = self._page_cache.get(cache_key)
+        if pixmap is not None:
+            self._page_cache.move_to_end(cache_key)
+        else:
+            page = self._doc[self._current_page]
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(self._zoom, self._zoom), alpha=False)
+            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+            tinted = apply_reading_tint(qimg, self._reading_mode, night_mode=self._night_variant)
+            pixmap = QPixmap.fromImage(tinted)
+            self._page_cache[cache_key] = pixmap
+            while len(self._page_cache) > MAX_PAGE_CACHE:
+                self._page_cache.popitem(last=False)
+
+        pkey = str(self._current_page)
+        self._canvas.set_page_pixmap(pixmap, self._zoom)
+        self._canvas.set_annotations(
+            self._highlights.get(pkey, []),
+            self._inks.get(pkey, []),
+            self._comments.get(pkey, []),
+        )
+        self._update_bookmark_ui()
+
+    # Annotations & Undo
+    def _on_highlight_added(self, item: dict[str, Any]) -> None:
+        pkey = str(self._current_page)
+        self._highlights.setdefault(pkey, []).append(item)
+        self._highlight_undo_stack.append((pkey, item))
+        self._render_current_page()
+        self._save_book_state_async()
+
+    def _on_ink_stroke_added(self, stroke: dict[str, Any]) -> None:
+        pkey = str(self._current_page)
+        self._inks.setdefault(pkey, []).append(stroke)
+        self._annotation_undo_stack.append(("ink", pkey, stroke))
+        self._render_current_page()
+        self._save_book_state_async()
+
+    def _on_comment_requested(self, px: float, py: float) -> None:
+        text, ok = QInputDialog.getText(self, "Add Page Note", "Comment:")
+        if not ok or not text.strip():
+            return
+        pkey = str(self._current_page)
+        note = {"x": px, "y": py, "text": text.strip()}
+        self._comments.setdefault(pkey, []).append(note)
+        self._annotation_undo_stack.append(("comment", pkey, note))
+        self._render_current_page()
+        self._save_book_state_async()
+
+    def _on_erase_requested(self, px: float, py: float) -> None:
+        pkey = str(self._current_page)
+        changed = False
+        hls = self._highlights.get(pkey, [])
+        kept_hls = [h for h in hls if not (h["rect"][0] <= px <= h["rect"][2] and h["rect"][1] <= py <= h["rect"][3])]
+        if len(kept_hls) != len(hls):
+            self._highlights[pkey] = kept_hls
+            changed = True
+
+        inks = self._inks.get(pkey, [])
+        kept_inks = [
+            s for s in inks
+            if not any(abs(pt[0] - px) <= 10 and abs(pt[1] - py) <= 10 for pt in s.get("points", []))
+        ]
+        if len(kept_inks) != len(inks):
+            self._inks[pkey] = kept_inks
+            changed = True
+
+        comments = self._comments.get(pkey, [])
+        kept_comments = [c for c in comments if abs(c["x"] - px) > 14 or abs(c["y"] - py) > 14]
+        if len(kept_comments) != len(comments):
+            self._comments[pkey] = kept_comments
+            changed = True
+
+        if changed:
+            self._render_current_page()
+            self._save_book_state_async()
+
+    def undo_last_highlight(self) -> None:
+        while self._highlight_undo_stack:
+            pkey, target = self._highlight_undo_stack.pop()
+            bucket = self._highlights.get(pkey, [])
+            if target in bucket:
+                bucket.remove(target)
+                self._render_current_page()
+                self._save_book_state_async()
+                return
+
+    def undo_last_annotation(self) -> None:
+        while self._annotation_undo_stack:
+            kind, pkey, target = self._annotation_undo_stack.pop()
+            bucket = self._inks.get(pkey, []) if kind == "ink" else self._comments.get(pkey, [])
+            if target in bucket:
+                bucket.remove(target)
+                self._render_current_page()
+                self._save_book_state_async()
+                return
+
+    # Bookmarks
+    def toggle_bookmark(self) -> None:
+        if self._current_page in self._bookmarks:
+            self._bookmarks.remove(self._current_page)
+        else:
+            self._bookmarks.append(self._current_page)
+            self._bookmarks.sort()
+        self._update_bookmark_ui()
+        self._save_book_state_async()
+
+    def _update_bookmark_ui(self) -> None:
+        is_bm = self._current_page in self._bookmarks
+        self._bookmark_btn.setText("★ Bookmarked" if is_bm else "☆ Bookmark")
+        self._bookmark_combo.blockSignals(True)
+        self._bookmark_combo.clear()
+        self._bookmark_combo.addItem(f"Bookmarks ({len(self._bookmarks)})", userData=-1)
+        for p_idx in self._bookmarks:
+            self._bookmark_combo.addItem(f"Page {p_idx + 1}", userData=p_idx)
+        self._bookmark_combo.blockSignals(False)
+
+    def _jump_to_selected_bookmark(self, idx: int) -> None:
+        p_idx = self._bookmark_combo.itemData(idx)
+        if isinstance(p_idx, int) and p_idx >= 0:
+            self.go_to_page(p_idx)
+
+    # Export Annotated PDF
+    def prompt_export_annotated_pdf(self) -> None:
+        default_name = f"{Path(self._current_title).stem}_annotated.pdf"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Annotated Copy",
+            default_name,
+            "PDF Files (*.pdf)",
+        )
+        if out_path:
+            self.export_annotated_pdf(Path(out_path))
+
+    def export_annotated_pdf(self, dest_path: Path) -> Path:
+        if self._doc is None:
+            raise RuntimeError("No document loaded")
+        out_doc = pymupdf.open()
+        out_doc.insert_pdf(self._doc)
+
+        for pkey, hls in self._highlights.items():
+            p_idx = int(pkey)
+            if 0 <= p_idx < len(out_doc):
+                page = out_doc[p_idx]
+                for hl in hls:
+                    rect = pymupdf.Rect(*hl["rect"])
+                    annot = page.add_highlight_annot(rect)
+                    annot.set_colors(stroke=_hex_to_rgb_tuple(hl["color"]))
+                    annot.update(opacity=0.45)
+
+        for pkey, strokes in self._inks.items():
+            p_idx = int(pkey)
+            if 0 <= p_idx < len(out_doc):
+                page = out_doc[p_idx]
+                for stroke in strokes:
+                    pts = [tuple(pt) for pt in stroke.get("points", [])]
+                    if len(pts) < 2:
+                        continue
+                    annot = page.add_ink_annot([pts])
+                    annot.set_colors(stroke=_hex_to_rgb_tuple(stroke["color"]))
+                    annot.set_border(width=max(1, int(stroke.get("width", 2))))
+                    annot.update(opacity=0.65 if stroke.get("tool") == "Pencil" else 1.0)
+
+        for pkey, notes in self._comments.items():
+            p_idx = int(pkey)
+            if 0 <= p_idx < len(out_doc):
+                page = out_doc[p_idx]
+                for note in notes:
+                    annot = page.add_text_annot((note["x"], note["y"]), note["text"])
+                    annot.update()
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        out_doc.save(str(dest_path), deflate=True, garbage=3)
+        out_doc.close()
+        return dest_path
+
+    # 120K Dictionary Lookup
+    def _on_page_word_double_clicked(self, px: float, py: float) -> None:
+        if self._doc is None or not (0 <= self._current_page < len(self._doc)):
+            return
+        words = self._doc[self._current_page].get_text("words")
+        hit_word = ""
+        for x0, y0, x1, y1, w_text, *_rest in words:
+            if x0 - 2 <= px <= x1 + 2 and y0 - 2 <= py <= y1 + 2:
+                hit_word = str(w_text)
+                break
+        if hit_word:
+            self.lookup_word(hit_word)
+
+    def lookup_word(self, raw_word: str) -> None:
+        clean = self.dictionary.normalize_word(raw_word)
+        if not clean:
+            return
+        # Fast offline check first (<1ms); silent online fallback runs on QThreadPool if missing
+        offline = self.dictionary.lookup_offline(clean)
+        if offline is not None:
+            self._dict_card.show_result(offline)
+            return
+
+        def _online() -> dict[str, str] | None:
+            return self.dictionary.lookup_online(clean)
+
+        submit_task(
+            _online,
+            on_success=lambda res: self._dict_card.show_result(res) if res else self._dict_card.show_not_found(clean),
+            on_error=lambda _e: self._dict_card.show_not_found(clean),
+        )
+
+    # Persistence
+    def _load_book_state_async(self) -> None:
+        file_key = self._current_file
+
+        def _query() -> dict[str, Any] | None:
+            return self.db.query_one(
+                """
+                SELECT current_page, zoom, reading_mode, annotations_json, bookmarks_json
+                FROM ebook_progress WHERE file_path = ?
+                """,
+                (file_key,),
+            )
+
+        def _apply(row: dict[str, Any] | None) -> None:
+            if not row or file_key != self._current_file:
+                return
+            try:
+                ann = json.loads(row.get("annotations_json") or "{}")
+                self._highlights = ann.get("highlights", {})
+                self._inks = ann.get("inks", {})
+                self._comments = ann.get("comments", {})
+                self._bookmarks = [int(p) for p in json.loads(row.get("bookmarks_json") or "[]")]
+            except json.JSONDecodeError:
+                pass
+            self._zoom = float(row.get("zoom") or 1.25)
+            self._reading_mode = str(row.get("reading_mode") or self._reading_mode)
+            self.go_to_page(int(row.get("current_page") or 0))
+            self._render_current_page()
+
+        submit_task(_query, on_success=_apply)
+
+    def _save_book_state_async(self) -> None:
+        file_key = self._current_file
+        title = self._current_title
+        page = self._current_page
+        zoom = self._zoom
+        mode = self._reading_mode
+        ann_json = json.dumps(
+            {
+                "highlights": self._highlights,
+                "inks": self._inks,
+                "comments": self._comments,
+            }
+        )
+        bm_json = json.dumps(self._bookmarks)
+        now = datetime.now(timezone.utc).isoformat()
+
+        submit_task(
+            self.db.execute,
+            """
+            INSERT INTO ebook_progress (file_path, title, scroll_pos, current_page, zoom, reading_mode, font_size, annotations_json, bookmarks_json, updated_at)
+            VALUES (?, ?, 0, ?, ?, ?, 15, ?, ?, ?)
+            ON CONFLICT(file_path) DO UPDATE SET
+                title = excluded.title,
+                current_page = excluded.current_page,
+                zoom = excluded.zoom,
+                reading_mode = excluded.reading_mode,
+                annotations_json = excluded.annotations_json,
+                bookmarks_json = excluded.bookmarks_json,
+                updated_at = excluded.updated_at
+            """,
+            (file_key, title, page, zoom, mode, ann_json, bm_json, now),
+        )
+
+    def shutdown(self) -> None:
+        if self._doc is not None:
+            self._doc.close()
+            self._doc = None

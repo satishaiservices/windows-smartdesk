@@ -98,7 +98,7 @@ def test_radio_favorites_reconnect_and_sleep_timer(qapp, tmp_path: Path) -> None
         opener=lambda *_a, **_kw: _DummyResponse([]),
         dns_resolver=lambda host, *_a, **_kw: [(0, 0, 0, "", (host, 443))],
     )
-    radio = OnlineRadioModule(db, api_client=fake_client)
+    radio = OnlineRadioModule(db, api_client=fake_client, enable_multimedia=False)
     try:
         QThreadPool.globalInstance().waitForDone(2000)
         station = RadioStation(

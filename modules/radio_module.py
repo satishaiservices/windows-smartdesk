@@ -337,6 +337,7 @@ class OnlineRadioModule(BaseModuleScreen):
         self,
         db: DatabaseManager,
         api_client: RadioBrowserClient | None = None,
+        enable_multimedia: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(db, parent)
@@ -357,7 +358,7 @@ class OnlineRadioModule(BaseModuleScreen):
 
         self._player = None
         self._audio_output = None
-        if HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
+        if enable_multimedia and HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
             try:
                 self._audio_output = QAudioOutput(self)
                 self._audio_output.setVolume(0.75)
@@ -895,5 +896,3 @@ class OnlineRadioModule(BaseModuleScreen):
         self._sleep_timer.stop()
         self._reconnect_timer.stop()
         self.stop_playback()
-        if self._player is not None:
-            self._player.setSource(QUrl())

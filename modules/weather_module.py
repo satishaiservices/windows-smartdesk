@@ -1,0 +1,694 @@
+"""Weather App module with keyless Open-Meteo API, SQLite cache, and vector weather icons."""
+
+from __future__ import annotations
+
+import json
+import ssl
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+import certifi
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.database import DatabaseManager
+from core.workers import submit_task
+from modules.base import BaseModuleScreen
+
+
+def wmo_code_info(code: int, is_day: bool = True) -> tuple[str, str]:
+    """Map WMO weather code to (description, icon_kind)."""
+    if code == 0:
+        return ("Clear Sky", "sun" if is_day else "moon")
+    if code in (1, 2):
+        return ("Partly Cloudy", "partly_cloudy")
+    if code == 3:
+        return ("Overcast", "cloudy")
+    if code in (45, 48):
+        return ("Foggy", "fog")
+    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        return ("Rain / Showers", "rain")
+    if code in (71, 73, 75, 77, 85, 86):
+        return ("Snow", "snow")
+    if code in (95, 96, 99):
+        return ("Thunderstorm", "storm")
+    return ("Cloudy", "cloudy")
+
+
+def wind_direction_compass(degrees: float) -> str:
+    dirs = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    idx = int((degrees + 22.5) // 45) % 8
+    return dirs[idx]
+
+
+def c_to_f(temp_c: float) -> float:
+    return (temp_c * 9.0 / 5.0) + 32.0
+
+
+def format_temp(temp_c: float | None, unit: str) -> str:
+    if temp_c is None:
+        return "--"
+    val = c_to_f(temp_c) if unit == "F" else temp_c
+    return f"{val:.1f}°{unit}"
+
+
+class VectorWeatherIcon(QWidget):
+    """Custom QPainter vector weather icon adapting cleanly to WMO condition codes."""
+
+    def __init__(self, size: int = 72, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = "sun"
+        self.setFixedSize(size, size)
+
+    def set_condition(self, icon_kind: str) -> None:
+        self._kind = icon_kind
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        s = min(w, h)
+
+        def draw_sun(cx: float, cy: float, r: float) -> None:
+            p.setPen(QPen(QColor("#F59F00"), max(2, int(s * 0.05)), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for i in range(8):
+                import math
+                ang = i * math.pi / 4.0
+                p.drawLine(
+                    int(cx + math.cos(ang) * r * 1.25),
+                    int(cy + math.sin(ang) * r * 1.25),
+                    int(cx + math.cos(ang) * r * 1.65),
+                    int(cy + math.sin(ang) * r * 1.65),
+                )
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FCC419"))
+            p.drawEllipse(int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+
+        def draw_cloud(ox: float, oy: float, scale: float, color: str = "#E9ECEF") -> None:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(int(ox + 8 * scale), int(oy + 18 * scale), int(26 * scale), int(26 * scale))
+            p.drawEllipse(int(ox + 22 * scale), int(oy + 6 * scale), int(32 * scale), int(32 * scale))
+            p.drawEllipse(int(ox + 42 * scale), int(oy + 16 * scale), int(24 * scale), int(24 * scale))
+            p.drawRoundedRect(int(ox + 16 * scale), int(oy + 24 * scale), int(42 * scale), int(20 * scale), 8, 8)
+
+        if self._kind == "sun":
+            draw_sun(w * 0.5, h * 0.5, s * 0.24)
+        elif self._kind == "moon":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFD43B"))
+            p.drawEllipse(int(w * 0.24), int(h * 0.22), int(s * 0.52), int(s * 0.52))
+            p.setBrush(QColor("#1A1F2B"))
+            p.drawEllipse(int(w * 0.38), int(h * 0.16), int(s * 0.45), int(s * 0.45))
+        elif self._kind == "partly_cloudy":
+            draw_sun(w * 0.65, h * 0.34, s * 0.17)
+            draw_cloud(w * 0.08, h * 0.22, s / 72.0, "#F1F3F5")
+        elif self._kind == "rain":
+            draw_cloud(w * 0.08, h * 0.10, s / 72.0, "#CED4DA")
+            p.setPen(QPen(QColor("#339AF0"), max(2, int(s * 0.05)), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for rx in (0.30, 0.50, 0.70):
+                p.drawLine(int(w * rx), int(h * 0.68), int(w * (rx - 0.06)), int(h * 0.86))
+        elif self._kind == "storm":
+            draw_cloud(w * 0.08, h * 0.08, s / 72.0, "#ADB5BD")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFD43B"))
+            p.drawPolygon(
+                [
+                    Qt.QPoint(int(w * 0.52), int(h * 0.54)) if hasattr(Qt, "QPoint") else None,
+                ]
+            ) if False else None
+            from PySide6.QtCore import QPoint
+            p.drawPolygon(
+                [
+                    QPoint(int(w * 0.52), int(h * 0.52)),
+                    QPoint(int(w * 0.38), int(h * 0.72)),
+                    QPoint(int(w * 0.50), int(h * 0.72)),
+                    QPoint(int(w * 0.44), int(h * 0.90)),
+                    QPoint(int(w * 0.64), int(h * 0.66)),
+                    QPoint(int(w * 0.52), int(h * 0.66)),
+                ]
+            )
+        elif self._kind == "snow":
+            draw_cloud(w * 0.08, h * 0.10, s / 72.0, "#DEE2E6")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#A5D8FF"))
+            for sx in (0.30, 0.50, 0.70):
+                p.drawEllipse(int(w * sx - 3), int(h * 0.74), 6, 6)
+        elif self._kind == "fog":
+            draw_cloud(w * 0.08, h * 0.08, s / 72.0, "#CED4DA")
+            p.setPen(QPen(QColor("#868E96"), max(2, int(s * 0.05)), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(int(w * 0.2), int(h * 0.72), int(w * 0.8), int(h * 0.72))
+            p.drawLine(int(w * 0.25), int(h * 0.84), int(w * 0.75), int(h * 0.84))
+        else:
+            draw_cloud(w * 0.08, h * 0.18, s / 72.0, "#DEE2E6")
+
+
+class TempRangeBar(QWidget):
+    """Visual min/max temperature range bar for the 7-day forecast."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._start_frac = 0.2
+        self._end_frac = 0.8
+        self.setFixedSize(140, 14)
+
+    def set_range(self, day_min: float, day_max: float, week_min: float, week_max: float) -> None:
+        span = max(0.1, week_max - week_min)
+        self._start_frac = max(0.0, min(1.0, (day_min - week_min) / span))
+        self._end_frac = max(self._start_frac + 0.06, min(1.0, (day_max - week_min) / span))
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(128, 128, 128, 55))
+        p.drawRoundedRect(0, 3, w, h - 6, 4, 4)
+
+        x0 = int(self._start_frac * w)
+        x1 = int(self._end_frac * w)
+        p.setBrush(QColor("#F59F00"))
+        p.drawRoundedRect(x0, 3, max(8, x1 - x0), h - 6, 4, 4)
+
+
+class OpenMeteoClient:
+    """Keyless Open-Meteo Geocoding + Forecast client using certifi HTTPS verification."""
+
+    def __init__(self, opener: Callable[..., Any] | None = None) -> None:
+        self._opener = opener or urllib.request.urlopen
+        self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+
+    def search_locations(self, query: str, count: int = 8) -> list[dict[str, Any]]:
+        url = (
+            "https://geocoding-api.open-meteo.com/v1/search?"
+            + urllib.parse.urlencode({"name": query, "count": count, "language": "en", "format": "json"})
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SmartDesk-Weather/1.0"})
+        with self._opener(req, context=self._ssl_ctx, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return list(data.get("results") or [])
+
+    def fetch_forecast(self, name: str, lat: float, lon: float, country: str = "") -> dict[str, Any]:
+        url = (
+            "https://api.open-meteo.com/v1/forecast?"
+            + urllib.parse.urlencode(
+                {
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": (
+                        "temperature_2m,relative_humidity_2m,apparent_temperature,"
+                        "pressure_msl,wind_speed_10m,wind_direction_10m,"
+                        "uv_index,weather_code,is_day"
+                    ),
+                    "hourly": "temperature_2m,weather_code,uv_index",
+                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,uv_index_max",
+                    "timezone": "auto",
+                    "forecast_days": 7,
+                }
+            )
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "SmartDesk-Weather/1.0"})
+        with self._opener(req, context=self._ssl_ctx, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        return {
+            "city": f"{name}, {country}".strip(", "),
+            "name": name,
+            "country": country,
+            "latitude": lat,
+            "longitude": lon,
+            "current": data.get("current", {}),
+            "hourly": data.get("hourly", {}),
+            "daily": data.get("daily", {}),
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "source": "Live",
+        }
+
+
+class WeatherAppModule(BaseModuleScreen):
+    """Weather App with SQLite immediate-cache render, autocomplete, 24h & 7d forecasts."""
+
+    module_id = "weather"
+    title = "Weather App"
+    subtitle = "Keyless Open-Meteo conditions, 24-hour & 7-day forecasts with SQLite cache"
+    icon_name = "weather"
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        client: OpenMeteoClient | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(db, parent)
+        self.client = client or OpenMeteoClient()
+        self._unit = self.db.get_setting("weather_unit", "C") or "C"
+        self._unit_btn: QPushButton | None = None
+        self._active_city = {
+            "name": "New Delhi",
+            "country": "India",
+            "latitude": 28.6139,
+            "longitude": 77.2090,
+        }
+        self._last_payload: dict[str, Any] | None = None
+
+        self._autocomplete_timer = QTimer(self)
+        self._autocomplete_timer.setSingleShot(True)
+        self._autocomplete_timer.setInterval(300)
+        self._autocomplete_timer.timeout.connect(self._fetch_autocomplete_async)
+
+        self._build_ui()
+        self._load_saved_cities_async()
+        self._load_cached_then_refresh()
+
+    def create_action_controls(self) -> list[QWidget]:
+        self._unit_btn = QPushButton(f"°{self._unit}")
+        self._unit_btn.setObjectName("WeatherUnitBtn")
+        self._unit_btn.setFixedWidth(54)
+        self._unit_btn.clicked.connect(self.toggle_unit)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.refresh_active_weather)
+        return [self._unit_btn, refresh_btn]
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(12)
+
+        # Search + Save City row
+        search_row = QHBoxLayout()
+        self._search_input = QLineEdit()
+        self._search_input.setObjectName("WeatherSearchInput")
+        self._search_input.setPlaceholderText("Search city or location (autocomplete)...")
+        self._search_input.textEdited.connect(lambda _t: self._autocomplete_timer.start())
+        self._search_input.returnPressed.connect(self._search_and_select_first)
+
+        search_btn = QPushButton("Search")
+        search_btn.setObjectName("AccentButton")
+        search_btn.clicked.connect(self._search_and_select_first)
+
+        save_city_btn = QPushButton("+ Save City")
+        save_city_btn.setObjectName("WeatherSaveCityBtn")
+        save_city_btn.clicked.connect(self.save_current_city)
+
+        search_row.addWidget(self._search_input, 1)
+        search_row.addWidget(search_btn)
+        search_row.addWidget(save_city_btn)
+        root.addLayout(search_row)
+
+        # Autocomplete suggestions dropdown list
+        self._suggestions_list = QListWidget()
+        self._suggestions_list.setObjectName("WeatherAutocompleteList")
+        self._suggestions_list.setMaximumHeight(130)
+        self._suggestions_list.setVisible(False)
+        self._suggestions_list.itemClicked.connect(self._on_suggestion_clicked)
+        root.addWidget(self._suggestions_list)
+
+        # Saved Cities strip
+        saved_scroll = QScrollArea()
+        saved_scroll.setWidgetResizable(True)
+        saved_scroll.setFixedHeight(44)
+        saved_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._saved_strip_widget = QWidget()
+        self._saved_strip_layout = QHBoxLayout(self._saved_strip_widget)
+        self._saved_strip_layout.setContentsMargins(0, 2, 0, 2)
+        self._saved_strip_layout.setSpacing(8)
+        self._saved_strip_layout.addStretch(1)
+        saved_scroll.setWidget(self._saved_strip_widget)
+        root.addWidget(saved_scroll)
+
+        # Current Weather Hero Card
+        hero = QFrame()
+        hero.setObjectName("PanelSurface")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(20, 16, 20, 16)
+        hero_layout.setSpacing(18)
+
+        self._hero_icon = VectorWeatherIcon(size=84)
+        hero_layout.addWidget(self._hero_icon)
+
+        left_info = QVBoxLayout()
+        left_info.setSpacing(4)
+        self._city_lbl = QLabel("New Delhi, India")
+        self._city_lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        self._temp_lbl = QLabel("--")
+        self._temp_lbl.setObjectName("WeatherTempLabel")
+        self._temp_lbl.setStyleSheet("font-size: 38px; font-weight: 800;")
+        self._cond_lbl = QLabel("Loading...")
+        self._cond_lbl.setObjectName("MutedLabel")
+        left_info.addWidget(self._city_lbl)
+        left_info.addWidget(self._temp_lbl)
+        left_info.addWidget(self._cond_lbl)
+        hero_layout.addLayout(left_info, 1)
+
+        metrics_col = QVBoxLayout()
+        metrics_col.setSpacing(4)
+        self._feels_lbl = QLabel("Feels like: --")
+        self._humidity_lbl = QLabel("Humidity: --")
+        self._wind_lbl = QLabel("Wind: --")
+        self._uv_pressure_lbl = QLabel("UV: --   •   Pressure: --")
+        for lbl in (self._feels_lbl, self._humidity_lbl, self._wind_lbl, self._uv_pressure_lbl):
+            lbl.setStyleSheet("font-size: 13px; font-weight: 600;")
+            metrics_col.addWidget(lbl)
+        hero_layout.addLayout(metrics_col)
+        root.addWidget(hero)
+
+        # 24-Hour Scrollable Hourly Forecast
+        hourly_card = QFrame()
+        hourly_card.setObjectName("PanelSurface")
+        hourly_card_layout = QVBoxLayout(hourly_card)
+        hourly_card_layout.setContentsMargins(14, 10, 14, 10)
+        hourly_card_layout.setSpacing(6)
+
+        h_hdr = QLabel("24-Hour Forecast")
+        h_hdr.setObjectName("SecondaryLabel")
+        hourly_card_layout.addWidget(h_hdr)
+
+        hourly_scroll = QScrollArea()
+        hourly_scroll.setWidgetResizable(True)
+        hourly_scroll.setFixedHeight(112)
+        hourly_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._hourly_container = QWidget()
+        self._hourly_layout = QHBoxLayout(self._hourly_container)
+        self._hourly_layout.setContentsMargins(0, 0, 0, 0)
+        self._hourly_layout.setSpacing(10)
+        hourly_scroll.setWidget(self._hourly_container)
+        hourly_card_layout.addWidget(hourly_scroll)
+        root.addWidget(hourly_card)
+
+        # 7-Day Forecast with min/max bars
+        daily_card = QFrame()
+        daily_card.setObjectName("PanelSurface")
+        daily_card_layout = QVBoxLayout(daily_card)
+        daily_card_layout.setContentsMargins(14, 12, 14, 12)
+        daily_card_layout.setSpacing(6)
+
+        d_hdr = QLabel("7-Day Forecast")
+        d_hdr.setObjectName("SecondaryLabel")
+        daily_card_layout.addWidget(d_hdr)
+
+        self._daily_rows_layout = QVBoxLayout()
+        self._daily_rows_layout.setSpacing(6)
+        daily_card_layout.addLayout(self._daily_rows_layout)
+        root.addWidget(daily_card, 1)
+
+    def toggle_unit(self) -> None:
+        self._unit = "F" if self._unit == "C" else "C"
+        if self._unit_btn is not None:
+            self._unit_btn.setText(f"°{self._unit}")
+        submit_task(self.db.set_setting, "weather_unit", self._unit)
+        if self._last_payload is not None:
+            self._render_payload(self._last_payload)
+
+    def _city_cache_key(self, city: dict[str, Any]) -> str:
+        return f"{city['name'].lower()}|{round(float(city['latitude']), 2)}|{round(float(city['longitude']), 2)}"
+
+    def _load_cached_then_refresh(self) -> None:
+        key = self._city_cache_key(self._active_city)
+
+        def _read_cache() -> dict[str, Any] | None:
+            row = self.db.query_one("SELECT payload_json FROM weather_cache WHERE city = ?", (key,))
+            if not row:
+                return None
+            data = json.loads(row["payload_json"])
+            data["source"] = "Cached"
+            return data
+
+        def _on_cache(data: dict[str, Any] | None) -> None:
+            if data is not None:
+                self._render_payload(data)
+            self.refresh_active_weather()
+
+        submit_task(_read_cache, on_success=_on_cache)
+
+    def refresh_active_weather(self) -> None:
+        city = dict(self._active_city)
+        key = self._city_cache_key(city)
+
+        def _fetch() -> dict[str, Any]:
+            payload = self.client.fetch_forecast(
+                city["name"],
+                float(city["latitude"]),
+                float(city["longitude"]),
+                str(city.get("country", "")),
+            )
+            self.db.execute(
+                """
+                INSERT INTO weather_cache (city, payload_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(city) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+            )
+            return payload
+
+        submit_task(
+            _fetch,
+            on_success=self._render_payload,
+            on_error=lambda _e: self._on_fetch_error(),
+        )
+
+    def _on_fetch_error(self) -> None:
+        if self._last_payload is None:
+            self._cond_lbl.setText("Offline — no cached weather available for this location")
+
+    def _fetch_autocomplete_async(self) -> None:
+        q = self._search_input.text().strip()
+        if len(q) < 2:
+            self._suggestions_list.setVisible(False)
+            return
+        submit_task(
+            self.client.search_locations,
+            q,
+            on_success=self._populate_autocomplete,
+            on_error=lambda _e: self._suggestions_list.setVisible(False),
+        )
+
+    def _populate_autocomplete(self, results: list[dict[str, Any]]) -> None:
+        self._suggestions_list.clear()
+        if not results:
+            self._suggestions_list.setVisible(False)
+            return
+        for loc in results:
+            label = ", ".join(p for p in (loc.get("name"), loc.get("admin1"), loc.get("country")) if p)
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, loc)
+            self._suggestions_list.addItem(item)
+        self._suggestions_list.setVisible(True)
+
+    def _on_suggestion_clicked(self, item: QListWidgetItem) -> None:
+        loc = item.data(Qt.ItemDataRole.UserRole)
+        self._suggestions_list.setVisible(False)
+        if isinstance(loc, dict):
+            self.select_city(
+                str(loc.get("name", "")),
+                float(loc.get("latitude", 0.0)),
+                float(loc.get("longitude", 0.0)),
+                str(loc.get("country", "")),
+            )
+
+    def _search_and_select_first(self) -> None:
+        q = self._search_input.text().strip()
+        if not q:
+            return
+        self._suggestions_list.setVisible(False)
+
+        def _search() -> list[dict[str, Any]]:
+            return self.client.search_locations(q, count=1)
+
+        def _done(results: list[dict[str, Any]]) -> None:
+            if results:
+                loc = results[0]
+                self.select_city(
+                    str(loc.get("name", q)),
+                    float(loc.get("latitude", 0.0)),
+                    float(loc.get("longitude", 0.0)),
+                    str(loc.get("country", "")),
+                )
+
+        submit_task(_search, on_success=_done)
+
+    def select_city(self, name: str, lat: float, lon: float, country: str = "") -> None:
+        self._active_city = {
+            "name": name,
+            "country": country,
+            "latitude": lat,
+            "longitude": lon,
+        }
+        self._load_cached_then_refresh()
+
+    def save_current_city(self) -> None:
+        c = self._active_city
+
+        def _insert() -> list[dict[str, Any]]:
+            self.db.execute(
+                """
+                INSERT OR IGNORE INTO weather_saved_cities (name, latitude, longitude, country, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (c["name"], float(c["latitude"]), float(c["longitude"]), c.get("country", ""), datetime.now(timezone.utc).isoformat()),
+            )
+            return self.db.query_all(
+                "SELECT id, name, latitude, longitude, country FROM weather_saved_cities ORDER BY id ASC"
+            )
+
+        submit_task(_insert, on_success=self._render_saved_cities)
+
+    def _load_saved_cities_async(self) -> None:
+        def _query() -> list[dict[str, Any]]:
+            rows = self.db.query_all(
+                "SELECT id, name, latitude, longitude, country FROM weather_saved_cities ORDER BY id ASC"
+            )
+            if not rows:
+                now = datetime.now(timezone.utc).isoformat()
+                defaults = [
+                    ("New Delhi", 28.6139, 77.2090, "India"),
+                    ("Bengaluru", 12.9716, 77.5946, "India"),
+                    ("London", 51.5072, -0.1276, "United Kingdom"),
+                ]
+                for name, lat, lon, country in defaults:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO weather_saved_cities (name, latitude, longitude, country, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (name, lat, lon, country, now),
+                    )
+                rows = self.db.query_all(
+                    "SELECT id, name, latitude, longitude, country FROM weather_saved_cities ORDER BY id ASC"
+                )
+            return rows
+
+        submit_task(_query, on_success=self._render_saved_cities)
+
+    def _render_saved_cities(self, rows: list[dict[str, Any]]) -> None:
+        while self._saved_strip_layout.count() > 0:
+            item = self._saved_strip_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        for row in rows:
+            btn = QPushButton(f"{row['name']}")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(
+                lambda _c=False, r=row: self.select_city(
+                    str(r["name"]), float(r["latitude"]), float(r["longitude"]), str(r.get("country", ""))
+                )
+            )
+            self._saved_strip_layout.addWidget(btn)
+        self._saved_strip_layout.addStretch(1)
+
+    def _render_payload(self, data: dict[str, Any]) -> None:
+        self._last_payload = data
+        cur = data.get("current", {})
+        hourly = data.get("hourly", {})
+        daily = data.get("daily", {})
+
+        self._city_lbl.setText(str(data.get("city", self._active_city["name"])))
+        temp_c = cur.get("temperature_2m")
+        feels_c = cur.get("apparent_temperature")
+        humidity = cur.get("relative_humidity_2m", "--")
+        wind_spd = cur.get("wind_speed_10m", "--")
+        wind_dir = cur.get("wind_direction_10m")
+        uv = cur.get("uv_index", "--")
+        pressure = cur.get("pressure_msl", "--")
+        wmo = int(cur.get("weather_code", 0) or 0)
+        is_day = bool(cur.get("is_day", 1))
+        desc, icon_kind = wmo_code_info(wmo, is_day=is_day)
+
+        self._hero_icon.set_condition(icon_kind)
+        self._temp_lbl.setText(format_temp(temp_c, self._unit))
+        self._cond_lbl.setText(f"{desc}   •   Source: {data.get('source', 'Live')}")
+        self._feels_lbl.setText(f"Feels like: {format_temp(feels_c, self._unit)}")
+        self._humidity_lbl.setText(f"Humidity: {humidity}%")
+        compass = wind_direction_compass(float(wind_dir)) if wind_dir is not None else ""
+        self._wind_lbl.setText(f"Wind: {wind_spd} km/h {compass}".strip())
+        self._uv_pressure_lbl.setText(f"UV Index: {uv}   •   Pressure: {pressure} hPa")
+
+        # 24-Hour Hourly cards
+        while self._hourly_layout.count() > 0:
+            it = self._hourly_layout.takeAt(0)
+            if it.widget() is not None:
+                it.widget().deleteLater()
+
+        h_times = hourly.get("time", [])[:24]
+        h_temps = hourly.get("temperature_2m", [])[:24]
+        h_codes = hourly.get("weather_code", [])[:24]
+        for t_str, h_temp, h_code in zip(h_times, h_temps, h_codes):
+            card = QFrame()
+            card.setObjectName("SegmentedSwitch")
+            card.setFixedWidth(74)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(6, 6, 6, 6)
+            cl.setSpacing(2)
+            hour_lbl = QLabel(str(t_str)[-5:])
+            hour_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hour_lbl.setObjectName("MutedLabel")
+            mini_icon = VectorWeatherIcon(size=28)
+            _, kind = wmo_code_info(int(h_code or 0), True)
+            mini_icon.set_condition(kind)
+            t_lbl = QLabel(format_temp(h_temp, self._unit))
+            t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            t_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
+            cl.addWidget(hour_lbl)
+            cl.addWidget(mini_icon, alignment=Qt.AlignmentFlag.AlignCenter)
+            cl.addWidget(t_lbl)
+            self._hourly_layout.addWidget(card)
+        self._hourly_layout.addStretch(1)
+
+        # 7-Day Forecast rows
+        while self._daily_rows_layout.count() > 0:
+            it = self._daily_rows_layout.takeAt(0)
+            if it.widget() is not None:
+                it.widget().deleteLater()
+
+        d_times = daily.get("time", [])[:7]
+        d_mins = daily.get("temperature_2m_min", [])[:7]
+        d_maxs = daily.get("temperature_2m_max", [])[:7]
+        d_codes = daily.get("weather_code", [])[:7]
+        if d_mins and d_maxs:
+            week_min = min(float(x) for x in d_mins)
+            week_max = max(float(x) for x in d_maxs)
+            for dt_str, d_min, d_max, d_code in zip(d_times, d_mins, d_maxs, d_codes):
+                row_w = QWidget()
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(4, 2, 4, 2)
+                rl.setSpacing(12)
+                day_lbl = QLabel(str(dt_str))
+                day_lbl.setFixedWidth(96)
+                d_icon = VectorWeatherIcon(size=22)
+                d_desc, d_kind = wmo_code_info(int(d_code or 0), True)
+                d_icon.set_condition(d_kind)
+                cond_lbl = QLabel(d_desc)
+                cond_lbl.setObjectName("MutedLabel")
+                cond_lbl.setFixedWidth(115)
+                min_lbl = QLabel(format_temp(float(d_min), self._unit))
+                min_lbl.setFixedWidth(64)
+                bar = TempRangeBar()
+                bar.set_range(float(d_min), float(d_max), week_min, week_max)
+                max_lbl = QLabel(format_temp(float(d_max), self._unit))
+                max_lbl.setFixedWidth(64)
+                max_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+                rl.addWidget(day_lbl)
+                rl.addWidget(d_icon)
+                rl.addWidget(cond_lbl)
+                rl.addWidget(min_lbl)
+                rl.addWidget(bar, 1)
+                rl.addWidget(max_lbl)
+                self._daily_rows_layout.addWidget(row_w)

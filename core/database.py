@@ -86,8 +86,12 @@ class DatabaseManager:
                     file_path TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     scroll_pos INTEGER NOT NULL DEFAULT 0,
+                    current_page INTEGER NOT NULL DEFAULT 0,
+                    zoom REAL NOT NULL DEFAULT 1.0,
                     reading_mode TEXT NOT NULL DEFAULT 'Standard',
                     font_size INTEGER NOT NULL DEFAULT 15,
+                    annotations_json TEXT NOT NULL DEFAULT '{}',
+                    bookmarks_json TEXT NOT NULL DEFAULT '[]',
                     updated_at TEXT NOT NULL
                 );
 
@@ -97,17 +101,64 @@ class DatabaseManager:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS weather_saved_cities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    latitude REAL NOT NULL,
+                    longitude REAL NOT NULL,
+                    country TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(name, latitude, longitude)
+                );
+
                 CREATE TABLE IF NOT EXISTS notes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
                     content TEXT NOT NULL DEFAULT '',
+                    note_type TEXT NOT NULL DEFAULT 'Text Note',
                     is_checklist INTEGER NOT NULL DEFAULT 0,
                     checklist_json TEXT NOT NULL DEFAULT '[]',
+                    page_color TEXT NOT NULL DEFAULT 'Warm Cream',
+                    ink_json TEXT NOT NULL DEFAULT '[]',
+                    cursor_pos INTEGER NOT NULL DEFAULT 0,
+                    scroll_pos INTEGER NOT NULL DEFAULT 0,
+                    move_completed_bottom INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
                 """
             )
+            self._ensure_columns(
+                "ebook_progress",
+                {
+                    "current_page": "INTEGER NOT NULL DEFAULT 0",
+                    "zoom": "REAL NOT NULL DEFAULT 1.0",
+                    "annotations_json": "TEXT NOT NULL DEFAULT '{}'",
+                    "bookmarks_json": "TEXT NOT NULL DEFAULT '[]'",
+                },
+            )
+            self._ensure_columns(
+                "notes",
+                {
+                    "note_type": "TEXT NOT NULL DEFAULT 'Text Note'",
+                    "page_color": "TEXT NOT NULL DEFAULT 'Warm Cream'",
+                    "ink_json": "TEXT NOT NULL DEFAULT '[]'",
+                    "cursor_pos": "INTEGER NOT NULL DEFAULT 0",
+                    "scroll_pos": "INTEGER NOT NULL DEFAULT 0",
+                    "move_completed_bottom": "INTEGER NOT NULL DEFAULT 0",
+                    "created_at": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
             self._conn.commit()
+
+    def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute(f"PRAGMA table_info({table});").fetchall()
+        }
+        for col_name, col_def in columns.items():
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
 
     @staticmethod
     def _utc_now() -> str:
