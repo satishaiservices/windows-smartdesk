@@ -21,11 +21,11 @@ from PySide6.QtWidgets import (
 from core.database import DatabaseManager
 from core.theme_manager import ThemeManager, ThemePalette
 from modules.base import BaseModuleScreen
-from modules.calculator import CalculatorModule
+from modules.calculator_module import CalculatorModule
 from modules.ebook_reader import EbookReaderModule
 from modules.notes_checklists import NotesChecklistsModule
-from modules.online_radio import OnlineRadioModule
-from modules.sound_recorder import SoundRecorderModule
+from modules.radio_module import OnlineRadioModule
+from modules.recorder_module import SoundRecorderModule
 from modules.weather_app import WeatherAppModule
 from ui.about_dialog import AboutDialog
 from ui.widgets import ModeSegmentedToggle, ModuleCard, ThemeSelectorCombo

@@ -56,6 +56,17 @@ class DatabaseManager:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS radio_favorites (
+                    station_uuid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    country TEXT NOT NULL DEFAULT '',
+                    genre TEXT NOT NULL DEFAULT '',
+                    codec TEXT NOT NULL DEFAULT '',
+                    bitrate INTEGER NOT NULL DEFAULT 0,
+                    stream_url TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS calculator_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     expression TEXT NOT NULL,

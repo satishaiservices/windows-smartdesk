@@ -6,7 +6,7 @@ from pathlib import Path
 
 from core.app_shell import SmartDeskWindow
 from core.database import DatabaseManager
-from modules.calculator import _safe_eval_expression
+from modules.calculator_module import safe_eval_expression
 from ui.about_dialog import AboutDialog
 from ui.widgets import ThemeSelectorCombo
 
@@ -97,6 +97,6 @@ def test_about_dialog_contains_full_profile_and_links(qapp, tmp_path: Path) -> N
 
 
 def test_calculator_scientific_evaluation() -> None:
-    assert abs(_safe_eval_expression("sin(30)", "DEG") - 0.5) < 1e-9
-    assert abs(_safe_eval_expression("sqrt(16) + 2^3", "DEG") - 12.0) < 1e-9
-    assert abs(_safe_eval_expression("log(100)", "DEG") - 2.0) < 1e-9
+    assert abs(safe_eval_expression("sin(30)", "DEG") - 0.5) < 1e-9
+    assert abs(safe_eval_expression("sqrt(16) + 2^3", "DEG") - 12.0) < 1e-9
+    assert abs(safe_eval_expression("log(100)", "DEG") - 2.0) < 1e-9
