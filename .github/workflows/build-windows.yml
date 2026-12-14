@@ -62,7 +62,7 @@ jobs:
         run: pip-audit
 
       - name: Run Automated QA & Security Suite
-        run: pytest -v
+        run: pytest -v --tb=short
 
       - name: Compile SmartDesk executable with PyInstaller
         run: pyinstaller packaging/smartdesk.spec --noconfirm

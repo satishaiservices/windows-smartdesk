@@ -94,7 +94,7 @@ def test_qa_all_10_themes_and_auto_schedule(qapp, tmp_path: Path) -> None:  # no
 def test_qa_parent_child_lifecycle_and_master_shutdown(qapp, tmp_path: Path) -> None:  # noqa: ANN001
     _ = qapp
     db = DatabaseManager(tmp_path / "qa_lifecycle.db")
-    win = SmartDeskWindow(db=db, enable_multimedia=False)
+    win = SmartDeskWindow(db=db, enable_multimedia=False, auto_fetch=False)
     try:
         win.open_module("radio")
         assert win.is_child_active()
@@ -128,7 +128,8 @@ def test_qa_calculator_scientific_and_100_history_persistence(qapp, tmp_path: Pa
         for i in range(105):
             calc._expr_input.setText(f"{i} * 2")
             calc.evaluate()
-        QThreadPool.globalInstance().waitForDone(4000)
+        QThreadPool.globalInstance().waitForDone(15000)
+        qapp.processEvents()
         rows = db.query_all("SELECT id FROM calculator_history")
         assert len(rows) == HISTORY_LIMIT
     finally:

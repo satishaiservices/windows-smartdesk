@@ -339,6 +339,7 @@ class OnlineRadioModule(BaseModuleScreen):
         db: DatabaseManager,
         api_client: RadioBrowserClient | None = None,
         enable_multimedia: bool = True,
+        auto_fetch: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(db, parent)
@@ -387,8 +388,9 @@ class OnlineRadioModule(BaseModuleScreen):
 
         self._build_ui()
         self._load_favorites_async()
-        self._load_countries_async()
-        self.refresh_stations()
+        if auto_fetch:
+            self._load_countries_async()
+            self.refresh_stations()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

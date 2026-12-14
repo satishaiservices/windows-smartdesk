@@ -14,7 +14,7 @@ from ui.widgets import ThemeSelectorCombo
 def test_parent_child_lifecycle_and_background_preservation(qapp, tmp_path: Path) -> None:  # noqa: ANN001
     _ = qapp
     db = DatabaseManager(tmp_path / "app.db")
-    win = SmartDeskWindow(db=db, enable_multimedia=False)
+    win = SmartDeskWindow(db=db, enable_multimedia=False, auto_fetch=False)
     try:
         assert win.windowTitle() == "SmartDesk"
         assert not win.is_child_active()
@@ -81,7 +81,7 @@ def test_parent_child_lifecycle_and_background_preservation(qapp, tmp_path: Path
 def test_about_dialog_contains_full_profile_and_links(qapp, tmp_path: Path) -> None:  # noqa: ANN001
     _ = qapp
     db = DatabaseManager(tmp_path / "about.db")
-    win = SmartDeskWindow(db=db)
+    win = SmartDeskWindow(db=db, enable_multimedia=False, auto_fetch=False)
     try:
         dlg = AboutDialog(win.theme_manager.palette, parent=win)
         links_lbl = dlg.findChild(type(win._status_label), "AboutLinksLabel")

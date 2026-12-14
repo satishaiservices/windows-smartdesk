@@ -756,23 +756,27 @@ class CalculatorModule(BaseModuleScreen):
 
     def _save_history_async(self, expr: str, result: str) -> None:
         def _insert_and_trim() -> list[dict]:
-            self.db.execute(
-                "INSERT INTO calculator_history (expression, result, created_at) VALUES (?, ?, ?)",
-                (expr, result, datetime.now(timezone.utc).isoformat()),
-            )
-            self.db.execute(
-                """
-                DELETE FROM calculator_history
-                WHERE id NOT IN (
-                    SELECT id FROM calculator_history ORDER BY id DESC LIMIT ?
+            def _tx(conn: object) -> list[dict]:
+                conn.execute(
+                    "INSERT INTO calculator_history (expression, result, created_at) VALUES (?, ?, ?)",
+                    (expr, result, datetime.now(timezone.utc).isoformat()),
                 )
-                """,
-                (HISTORY_LIMIT,),
-            )
-            return self.db.query_all(
-                "SELECT expression, result FROM calculator_history ORDER BY id DESC LIMIT ?",
-                (HISTORY_LIMIT,),
-            )
+                conn.execute(
+                    """
+                    DELETE FROM calculator_history
+                    WHERE id NOT IN (
+                        SELECT id FROM calculator_history ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (HISTORY_LIMIT,),
+                )
+                rows = conn.execute(
+                    "SELECT expression, result FROM calculator_history ORDER BY id DESC LIMIT ?",
+                    (HISTORY_LIMIT,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+            return self.db.run_in_transaction(_tx)
 
         submit_task(_insert_and_trim, on_success=self._populate_history)
 

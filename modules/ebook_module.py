@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import ssl
+import threading
 import urllib.parse
 import urllib.request
 import zlib
@@ -210,6 +211,14 @@ class OfflineDictionaryService:
         self.db_path = Path(db_path)
         self._opener = opener or urllib.request.urlopen
         self._ssl_ctx = create_secure_ssl_context()
+        self._thread_local = threading.local()
+
+    def _get_ro_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._thread_local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            self._thread_local.conn = conn
+        return conn
 
     @staticmethod
     def normalize_word(raw: str) -> str:
@@ -232,23 +241,20 @@ class OfflineDictionaryService:
         if clean.endswith("ing") and len(clean) > 5:
             candidates.extend([clean[:-3], clean[:-3] + "e"])
 
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
-        try:
-            for cand in candidates:
-                row = conn.execute(
-                    "SELECT headword, pos, def_zlib FROM entries WHERE word = ?",
-                    (cand,),
-                ).fetchone()
-                if row:
-                    definition = zlib.decompress(row[2]).decode("utf-8")
-                    return {
-                        "word": str(row[0]),
-                        "pos": str(row[1]),
-                        "definition": definition,
-                        "source": "Offline 120K",
-                    }
-        finally:
-            conn.close()
+        conn = self._get_ro_conn()
+        for cand in candidates:
+            row = conn.execute(
+                "SELECT headword, pos, def_zlib FROM entries WHERE word = ?",
+                (cand,),
+            ).fetchone()
+            if row:
+                definition = zlib.decompress(row[2]).decode("utf-8")
+                return {
+                    "word": str(row[0]),
+                    "pos": str(row[1]),
+                    "definition": definition,
+                    "source": "Offline 120K",
+                }
         return None
 
     def lookup_online(self, word: str) -> dict[str, str] | None:

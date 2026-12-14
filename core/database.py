@@ -225,6 +225,13 @@ class DatabaseManager:
             row = self._conn.execute(sql, params).fetchone()
             return dict(row) if row else None
 
+    def run_in_transaction(self, fn: Any) -> Any:
+        """Execute a multi-statement unit of work atomically under the DB lock."""
+        with self._lock:
+            result = fn(self._conn)
+            self._conn.commit()
+            return result
+
     def flush_and_close(self) -> None:
         """Checkpoint the WAL log and cleanly close the SQLite connection."""
         with self._lock:

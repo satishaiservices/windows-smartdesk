@@ -117,7 +117,12 @@ class ChildScreenContainer(QWidget):
 class SmartDeskWindow(QMainWindow):
     """Main SmartDesk Parent-Child QMainWindow and lifecycle controller."""
 
-    def __init__(self, db: DatabaseManager | None = None, enable_multimedia: bool = True) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager | None = None,
+        enable_multimedia: bool = True,
+        auto_fetch: bool = True,
+    ) -> None:
         super().__init__()
         self.db = db or DatabaseManager()
         self.theme_manager = ThemeManager(self.db, parent=self)
@@ -133,11 +138,11 @@ class SmartDeskWindow(QMainWindow):
 
         # Instantiate all 6 modules
         self.modules: dict[str, BaseModuleScreen] = {
-            "radio": OnlineRadioModule(self.db, enable_multimedia=enable_multimedia),
+            "radio": OnlineRadioModule(self.db, enable_multimedia=enable_multimedia, auto_fetch=auto_fetch),
             "calculator": CalculatorModule(self.db),
             "recorder": SoundRecorderModule(self.db, enable_multimedia=enable_multimedia),
             "ebook": EbookReaderModule(self.db),
-            "weather": WeatherAppModule(self.db),
+            "weather": WeatherAppModule(self.db, auto_fetch=auto_fetch),
             "notes": NotesChecklistsModule(self.db),
         }
 

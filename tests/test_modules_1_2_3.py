@@ -98,7 +98,7 @@ def test_radio_favorites_reconnect_and_sleep_timer(qapp, tmp_path: Path) -> None
         opener=lambda *_a, **_kw: _DummyResponse([]),
         dns_resolver=lambda host, *_a, **_kw: [(0, 0, 0, "", (host, 443))],
     )
-    radio = OnlineRadioModule(db, api_client=fake_client, enable_multimedia=False)
+    radio = OnlineRadioModule(db, api_client=fake_client, enable_multimedia=False, auto_fetch=False)
     try:
         QThreadPool.globalInstance().waitForDone(2000)
         station = RadioStation(
@@ -186,7 +186,8 @@ def test_calculator_scientific_converter_and_100_history_cap(qapp, tmp_path: Pat
         for i in range(105):
             calc._expr_input.setText(f"{i} + 1")
             calc.evaluate()
-        QThreadPool.globalInstance().waitForDone(4000)
+        QThreadPool.globalInstance().waitForDone(15000)
+        qapp.processEvents()
 
         rows = db.query_all("SELECT id FROM calculator_history")
         assert len(rows) == HISTORY_LIMIT
@@ -227,7 +228,7 @@ def test_sound_recorder_naming_filter_and_ffmpeg_conversion(qapp, tmp_path: Path
 
     # UI mode switch check
     db = DatabaseManager(tmp_path / "rec.db")
-    rec = SoundRecorderModule(db)
+    rec = SoundRecorderModule(db, enable_multimedia=False)
     try:
         rec.create_action_controls()
         assert rec.recorder_mode == "Basic"

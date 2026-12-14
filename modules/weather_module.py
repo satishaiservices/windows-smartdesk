@@ -254,6 +254,7 @@ class WeatherAppModule(BaseModuleScreen):
         self,
         db: DatabaseManager,
         client: OpenMeteoClient | None = None,
+        auto_fetch: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(db, parent)
@@ -275,7 +276,8 @@ class WeatherAppModule(BaseModuleScreen):
 
         self._build_ui()
         self._load_saved_cities_async()
-        self._load_cached_then_refresh()
+        if auto_fetch:
+            self._load_cached_then_refresh()
 
     def create_action_controls(self) -> list[QWidget]:
         self._unit_btn = QPushButton(f"°{self._unit}")
