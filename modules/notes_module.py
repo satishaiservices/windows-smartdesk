@@ -377,6 +377,140 @@ def sync_notes_remote(
     return f"WebDAV Sync HTTP {resp.status_code}"
 
 
+def pull_notes_remote(
+    provider: str,
+    endpoint_or_gist_id: str,
+    token_or_user: str = "",
+    password: str = "",
+) -> list[dict[str, Any]]:
+    """Pull serialized notes from a GitHub Gist or WebDAV endpoint with certifi TLS."""
+    target = endpoint_or_gist_id.strip()
+    if provider == "GitHub Gist":
+        if not target:
+            raise ValueError("GitHub Gist ID is required to pull remote notes")
+        url = enforce_https_url(f"https://api.github.com/gists/{target}")
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "SmartDesk-Notes/1.0",
+        }
+        if token_or_user.strip():
+            headers["Authorization"] = f"Bearer {token_or_user.strip()}"
+        resp = requests.get(url, headers=headers, verify=certifi.where(), timeout=8)
+        resp.raise_for_status()
+        gist_data = resp.json()
+        file_obj = (gist_data.get("files") or {}).get("smartdesk_notes.json")
+        if not isinstance(file_obj, dict) or "content" not in file_obj:
+            raise ValueError("Remote Gist does not contain smartdesk_notes.json")
+        raw_payload = json.loads(file_obj["content"])
+    else:
+        if not target:
+            raise ValueError("WebDAV URL is required to pull remote notes")
+        url = enforce_https_url(target)
+        headers = {"Accept": "application/json", "User-Agent": "SmartDesk-Notes/1.0"}
+        if token_or_user:
+            creds = base64.b64encode(f"{token_or_user}:{password}".encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {creds}"
+        resp = requests.get(url, headers=headers, verify=certifi.where(), timeout=8)
+        resp.raise_for_status()
+        raw_payload = resp.json()
+
+    notes = raw_payload.get("notes") if isinstance(raw_payload, dict) else raw_payload
+    if not isinstance(notes, list):
+        raise ValueError("Remote sync payload does not contain a valid notes list")
+    return [dict(n) for n in notes if isinstance(n, dict)]
+
+
+class _ChecklistRowWidget(QWidget):
+    """Interactive checklist row supporting check toggle, inline edit, and delete."""
+
+    def __init__(
+        self,
+        index: int,
+        text: str,
+        priority: str,
+        done: bool,
+        on_toggle: Any,
+        on_edit: Any,
+        on_delete: Any,
+        on_select: Any,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._index = index
+        self._on_edit = on_edit
+        self._on_select = on_select
+        self._orig_text = text
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(6)
+
+        self.checkbox = QCheckBox()
+        self.checkbox.setChecked(done)
+        self.checkbox.toggled.connect(lambda checked: on_toggle(self._index, checked))
+        layout.addWidget(self.checkbox)
+
+        self.prio_lbl = QLabel(f"[{priority}]")
+        self.prio_lbl.setObjectName("MutedLabel")
+        layout.addWidget(self.prio_lbl)
+
+        self.stack = QStackedWidget()
+        self.text_lbl = QLabel(text)
+        font = QFont(self.text_lbl.font())
+        font.setStrikeOut(done)
+        self.text_lbl.setFont(font)
+        self.text_lbl.setWordWrap(False)
+
+        self.inline_edit = QLineEdit(text)
+        self.inline_edit.returnPressed.connect(self.commit_inline_edit)
+        self.inline_edit.editingFinished.connect(self.commit_inline_edit)
+
+        self.stack.addWidget(self.text_lbl)
+        self.stack.addWidget(self.inline_edit)
+        self.stack.setCurrentIndex(0)
+        layout.addWidget(self.stack, 1)
+
+        self.edit_btn = QPushButton("Edit")
+        self.edit_btn.setFlat(True)
+        self.edit_btn.setToolTip("Edit checklist item inline")
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_btn.clicked.connect(self.begin_inline_edit)
+        layout.addWidget(self.edit_btn)
+
+        self.del_btn = QPushButton("×")
+        self.del_btn.setFlat(True)
+        self.del_btn.setFixedWidth(24)
+        self.del_btn.setToolTip("Delete checklist item")
+        self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.del_btn.clicked.connect(lambda _c=False: on_delete(self._index))
+        layout.addWidget(self.del_btn)
+
+    def begin_inline_edit(self) -> None:
+        self._on_select(self._index)
+        self.inline_edit.setText(self._orig_text)
+        self.stack.setCurrentIndex(1)
+        self.inline_edit.setFocus()
+        self.inline_edit.selectAll()
+
+    def commit_inline_edit(self) -> None:
+        if self.stack.currentIndex() != 1:
+            return
+        self.stack.setCurrentIndex(0)
+        new_text = self.inline_edit.text().strip()
+        if new_text and new_text != self._orig_text:
+            self._orig_text = new_text
+            self.text_lbl.setText(new_text)
+            self._on_edit(self._index, new_text)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._on_select(self._index)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        self.begin_inline_edit()
+        event.accept()
+
+
 class NotesChecklistsModule(BaseModuleScreen):
     """Notes & Checklists with 200ms auto-save, exact resume, ink markup, sync, and export."""
 
@@ -391,9 +525,11 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._current_note_type = "Text Note"
         self._current_page_color = "Warm Cream"
         self._checklist_items: list[dict[str, Any]] = []
+        self._all_notes_rows: list[dict[str, Any]] = []
         self._suppress_dirty = False
         self._is_syncing = False
         self._locked_ciphertext: str | None = None
+        self._pending_pull_notes: list[dict[str, Any]] | None = None
 
         # 200ms debounced auto-save
         self._autosave_timer = QTimer(self)
@@ -445,19 +581,26 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._sync_token = QLineEdit()
         self._sync_token.setEchoMode(QLineEdit.EchoMode.Password)
         self._sync_token.setPlaceholderText("GitHub Token or WebDAV Username")
+        self._sync_password = QLineEdit()
+        self._sync_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self._sync_password.setPlaceholderText("WebDAV Password (optional for GitHub Gist)")
 
         sync_btn_row = QHBoxLayout()
         save_sync_btn = QPushButton("Save & Sync Now")
         save_sync_btn.setObjectName("AccentButton")
         save_sync_btn.clicked.connect(self.trigger_online_sync)
+        self._pull_sync_btn = QPushButton("Pull / Restore from Remote")
+        self._pull_sync_btn.clicked.connect(lambda _c=False: self.pull_online_sync())
         self._remote_sync_lbl = QLabel("Offline ready")
         self._remote_sync_lbl.setObjectName("MutedLabel")
         sync_btn_row.addWidget(save_sync_btn)
+        sync_btn_row.addWidget(self._pull_sync_btn)
         sync_btn_row.addWidget(self._remote_sync_lbl, 1)
 
         sd_layout.addRow("Sync Provider:", self._sync_provider)
         sd_layout.addRow("Gist ID / WebDAV URL:", self._sync_endpoint)
         sd_layout.addRow("Token / Username:", self._sync_token)
+        sd_layout.addRow("WebDAV Password:", self._sync_password)
         sd_layout.addRow("", sync_btn_row)
         root.addWidget(self._sync_drawer)
 
@@ -479,6 +622,13 @@ class NotesChecklistsModule(BaseModuleScreen):
         lhdr.addStretch(1)
         lhdr.addWidget(del_btn)
         left_layout.addLayout(lhdr)
+
+        self._notes_search_input = QLineEdit()
+        self._notes_search_input.setObjectName("NotesSidebarSearch")
+        self._notes_search_input.setPlaceholderText("Search notes & checklists...")
+        self._notes_search_input.setClearButtonEnabled(True)
+        self._notes_search_input.textChanged.connect(lambda _t: self._render_filtered_notes_list())
+        left_layout.addWidget(self._notes_search_input)
 
         self._notes_list = QListWidget()
         self._notes_list.setObjectName("NotesSidebarList")
@@ -570,7 +720,6 @@ class NotesChecklistsModule(BaseModuleScreen):
 
         self._checklist_widget = QListWidget()
         self._checklist_widget.setObjectName("NoteChecklistWidget")
-        self._checklist_widget.itemChanged.connect(self._on_checklist_item_toggled)
         cp_layout.addWidget(self._checklist_widget, 1)
 
         chk_actions = QHBoxLayout()
@@ -687,22 +836,60 @@ class NotesChecklistsModule(BaseModuleScreen):
         for idx, entry in enumerate(self._checklist_items):
             done = bool(entry.get("done"))
             prio = str(entry.get("priority", "Medium"))
-            item = QListWidgetItem(f"[{prio}] {entry.get('text', '')}")
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if done else Qt.CheckState.Unchecked)
+            text = str(entry.get("text", ""))
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, idx)
-            font = QFont(item.font())
-            font.setStrikeOut(done)
-            item.setFont(font)
+            item.setToolTip(f"[{prio}] {text}")
+            row_w = _ChecklistRowWidget(
+                index=idx,
+                text=text,
+                priority=prio,
+                done=done,
+                on_toggle=self._set_checklist_item_done,
+                on_edit=self.edit_checklist_item,
+                on_delete=self.delete_checklist_item,
+                on_select=lambda i: self._checklist_widget.setCurrentRow(i),
+            )
+            item.setSizeHint(row_w.sizeHint())
             self._checklist_widget.addItem(item)
+            self._checklist_widget.setItemWidget(item, row_w)
         self._checklist_widget.blockSignals(False)
 
-    def _on_checklist_item_toggled(self, item: QListWidgetItem) -> None:
-        idx = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(idx, int) and 0 <= idx < len(self._checklist_items):
-            self._checklist_items[idx]["done"] = item.checkState() == Qt.CheckState.Checked
+    def _set_checklist_item_done(self, idx: int, done: bool) -> None:
+        if 0 <= idx < len(self._checklist_items):
+            self._checklist_items[idx]["done"] = bool(done)
             self._render_checklist_items()
+            self._checklist_widget.setCurrentRow(min(idx, max(0, len(self._checklist_items) - 1)))
             self._mark_dirty()
+
+    def edit_checklist_item(self, idx: int, new_text: str) -> bool:
+        """Update the text of a checklist entry and mark note dirty."""
+        clean = new_text.strip()
+        if not clean or not (0 <= idx < len(self._checklist_items)):
+            return False
+        self._checklist_items[idx]["text"] = clean
+        self._render_checklist_items()
+        self._checklist_widget.setCurrentRow(idx)
+        self._mark_dirty()
+        return True
+
+    def delete_checklist_item(self, idx: int) -> bool:
+        """Delete a checklist item row by index and persist."""
+        if not (0 <= idx < len(self._checklist_items)):
+            return False
+        self._checklist_items.pop(idx)
+        self._render_checklist_items()
+        if self._checklist_items:
+            self._checklist_widget.setCurrentRow(min(idx, len(self._checklist_items) - 1))
+        self._mark_dirty()
+        return True
+
+    def start_edit_checklist_row(self, idx: int) -> None:
+        """Switch a specific checklist row into inline edit mode."""
+        if 0 <= idx < self._checklist_widget.count():
+            w = self._checklist_widget.itemWidget(self._checklist_widget.item(idx))
+            if isinstance(w, _ChecklistRowWidget):
+                w.begin_inline_edit()
 
     def move_checklist_item(self, delta: int) -> None:
         row = self._checklist_widget.currentRow()
@@ -759,12 +946,36 @@ class NotesChecklistsModule(BaseModuleScreen):
 
         submit_task(_fetch, on_success=_done)
 
+    def _note_matches_query(self, row: dict[str, Any], q_lower: str) -> bool:
+        if not q_lower:
+            return True
+        if q_lower in str(row.get("title") or "").lower():
+            return True
+        content = str(row.get("content") or "")
+        if not is_encrypted_note(content) and q_lower in content.lower():
+            return True
+        try:
+            chk_items = json.loads(row.get("checklist_json") or "[]")
+            for entry in chk_items:
+                if q_lower in str(entry.get("text", "")).lower():
+                    return True
+        except (json.JSONDecodeError, TypeError):
+            pass
+        return False
+
     def _populate_notes_list(self, rows: list[dict[str, Any]]) -> None:
+        self._all_notes_rows = list(rows)
+        self._render_filtered_notes_list(select_active=True)
+
+    def _render_filtered_notes_list(self, select_active: bool = False) -> None:
         target_id = self._current_note_id
+        q_lower = self._notes_search_input.text().strip().lower() if hasattr(self, "_notes_search_input") else ""
+        filtered = [r for r in self._all_notes_rows if self._note_matches_query(r, q_lower)]
+
         self._notes_list.blockSignals(True)
         self._notes_list.clear()
-        target_row = 0
-        for idx, row in enumerate(rows):
+        target_row = -1
+        for idx, row in enumerate(filtered):
             badge = "☑" if row.get("note_type") == "Checklist" else "✎"
             item = QListWidgetItem(f"{badge}  {row.get('title') or 'Untitled'}")
             item.setData(Qt.ItemDataRole.UserRole, row)
@@ -773,9 +984,11 @@ class NotesChecklistsModule(BaseModuleScreen):
                 target_row = idx
         self._notes_list.blockSignals(False)
 
-        if self._notes_list.count() > 0:
-            self._notes_list.setCurrentRow(target_row)
-            self._apply_note_row(self._notes_list.item(target_row).data(Qt.ItemDataRole.UserRole))
+        if self._notes_list.count() > 0 and (select_active or target_row >= 0):
+            chosen = target_row if target_row >= 0 else 0
+            self._notes_list.setCurrentRow(chosen)
+            if select_active:
+                self._apply_note_row(self._notes_list.item(chosen).data(Qt.ItemDataRole.UserRole))
 
     def _on_note_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
         if current is None:
@@ -1018,6 +1231,11 @@ class NotesChecklistsModule(BaseModuleScreen):
             ),
         )
         self.db.set_setting("notes_last_active_id", str(p["id"]))
+        for row in self._all_notes_rows:
+            if int(row.get("id", -1)) == int(p["id"]):
+                row.update(p)
+                row["updated_at"] = now
+                break
 
     # Online Sync & Export
     def _load_sync_settings(self) -> None:
@@ -1025,26 +1243,139 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._sync_provider.setCurrentText(provider)
         self._sync_endpoint.setText(self.db.get_setting("notes_sync_endpoint", "") or "")
         self._sync_token.setText(self.db.get_setting("notes_sync_token", "") or "")
+        self._sync_password.setText(self.db.get_setting("notes_sync_password", "") or "")
 
     def trigger_online_sync(self) -> None:
         self.flush_current_note_sync()
         provider = self._sync_provider.currentText()
         endpoint = self._sync_endpoint.text().strip()
         token = self._sync_token.text().strip()
+        password = self._sync_password.text()
         self._remote_sync_lbl.setText("Syncing in background...")
 
         def _sync() -> str:
             self.db.set_setting("notes_sync_provider", provider)
             self.db.set_setting("notes_sync_endpoint", endpoint)
             self.db.set_setting("notes_sync_token", token)
+            self.db.set_setting("notes_sync_password", password)
             rows = self.db.query_all("SELECT * FROM notes ORDER BY id DESC")
-            return sync_notes_remote(rows, provider, endpoint, token)
+            return sync_notes_remote(rows, provider, endpoint, token, password=password)
 
         submit_task(
             _sync,
-            on_success=lambda msg: self._remote_sync_lbl.setText(msg),
-            on_error=lambda err: self._remote_sync_lbl.setText(f"Offline / Sync error: {err.splitlines()[0]}"),
+            on_success=self._on_push_sync_done,
+            on_error=self._on_sync_error,
         )
+
+    def _on_push_sync_done(self, msg: str) -> None:
+        self._remote_sync_lbl.setText(msg)
+
+    def _on_sync_error(self, err: str) -> None:
+        self._remote_sync_lbl.setText(f"Offline / Sync error: {err.splitlines()[0]}")
+
+    def pull_online_sync(self, confirm: bool = True) -> None:
+        """Pull notes from remote Gist or WebDAV into SQLite in a background worker."""
+        self.flush_current_note_sync()
+        provider = self._sync_provider.currentText()
+        endpoint = self._sync_endpoint.text().strip()
+        token = self._sync_token.text().strip()
+        password = self._sync_password.text()
+        self._remote_sync_lbl.setText("Fetching remote notes...")
+
+        def _fetch() -> tuple[list[dict[str, Any]], bool]:
+            self.db.set_setting("notes_sync_provider", provider)
+            self.db.set_setting("notes_sync_endpoint", endpoint)
+            self.db.set_setting("notes_sync_token", token)
+            self.db.set_setting("notes_sync_password", password)
+            remote_notes = pull_notes_remote(provider, endpoint, token, password=password)
+            return remote_notes, confirm
+
+        submit_task(
+            _fetch,
+            on_success=self._on_pull_fetched,
+            on_error=self._on_sync_error,
+        )
+
+    def _on_pull_fetched(self, result: tuple[list[dict[str, Any]], bool]) -> None:
+        remote_notes, confirm = result
+        if not remote_notes:
+            self._remote_sync_lbl.setText("Remote returned 0 notes")
+            return
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                "Confirm Pull / Restore",
+                f"Found {len(remote_notes)} note(s) on remote.\n\n"
+                "Merge and restore them into your local notes library? "
+                "(Existing notes with matching IDs will be updated.)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._remote_sync_lbl.setText("Pull cancelled")
+                return
+        count = self.apply_remote_notes(remote_notes)
+        self._remote_sync_lbl.setText(f"Restored {count} note(s) from remote")
+
+    def apply_remote_notes(self, remote_notes: list[dict[str, Any]]) -> int:
+        """Merge pulled remote notes into SQLite and refresh the sidebar."""
+        applied = 0
+        now = datetime.now(timezone.utc).isoformat()
+        for rn in remote_notes:
+            title = str(rn.get("title") or "Untitled Note")
+            content = str(rn.get("content") or "")
+            note_type = str(rn.get("note_type") or "Text Note")
+            is_chk = int(bool(rn.get("is_checklist", note_type == "Checklist")))
+            chk_json = rn.get("checklist_json") or "[]"
+            if not isinstance(chk_json, str):
+                chk_json = json.dumps(chk_json)
+            page_color = str(rn.get("page_color") or "Warm Cream")
+            if page_color not in PAGE_COLORS:
+                page_color = "Warm Cream"
+            ink_json = rn.get("ink_json") or "[]"
+            if not isinstance(ink_json, str):
+                ink_json = json.dumps(ink_json)
+            cursor_pos = int(rn.get("cursor_pos") or 0)
+            scroll_pos = int(rn.get("scroll_pos") or 0)
+            move_done = int(bool(rn.get("move_completed_bottom", 0)))
+            created_at = str(rn.get("created_at") or now)
+            updated_at = str(rn.get("updated_at") or now)
+            rid = rn.get("id")
+
+            existing = self.db.query_one("SELECT id FROM notes WHERE id = ?", (int(rid),)) if rid is not None else None
+            if existing is not None:
+                self.db.execute(
+                    """
+                    UPDATE notes SET title=?, content=?, note_type=?, is_checklist=?,
+                        checklist_json=?, page_color=?, ink_json=?, cursor_pos=?,
+                        scroll_pos=?, move_completed_bottom=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        title, content, note_type, is_chk, chk_json, page_color,
+                        ink_json, cursor_pos, scroll_pos, move_done, updated_at, int(rid),
+                    ),
+                )
+            else:
+                self.db.execute(
+                    """
+                    INSERT INTO notes (title, content, note_type, is_checklist, checklist_json,
+                        page_color, ink_json, cursor_pos, scroll_pos, move_completed_bottom,
+                        created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        title, content, note_type, is_chk, chk_json, page_color,
+                        ink_json, cursor_pos, scroll_pos, move_done, created_at, updated_at,
+                    ),
+                )
+            applied += 1
+
+        rows = self.db.query_all("SELECT * FROM notes ORDER BY id DESC")
+        if rows:
+            self._current_note_id = int(rows[0]["id"])
+        self._populate_notes_list(rows)
+        return applied
 
     def prompt_export(self, fmt: str) -> None:
         payload = self._collect_current_payload()

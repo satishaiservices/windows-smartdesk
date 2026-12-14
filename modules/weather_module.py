@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import certifi
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -29,6 +29,17 @@ from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
+
+
+def format_forecast_weekday(date_str: str, index: int = 0) -> str:
+    """Format an ISO YYYY-MM-DD date string into 'Today' or 'Mon, Dec 14'."""
+    if index == 0:
+        return "Today"
+    try:
+        dt = datetime.strptime(str(date_str).strip()[:10], "%Y-%m-%d")
+        return f"{dt.strftime('%a, %b')} {dt.day}"
+    except ValueError:
+        return str(date_str)
 
 
 def wmo_code_info(code: int, is_day: bool = True) -> tuple[str, str]:
@@ -113,9 +124,11 @@ class VectorWeatherIcon(QWidget):
         elif self._kind == "moon":
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#FFD43B"))
-            p.drawEllipse(int(w * 0.24), int(h * 0.22), int(s * 0.52), int(s * 0.52))
-            p.setBrush(QColor("#1A1F2B"))
-            p.drawEllipse(int(w * 0.38), int(h * 0.16), int(s * 0.45), int(s * 0.45))
+            moon_path = QPainterPath()
+            moon_path.addEllipse(w * 0.24, h * 0.22, s * 0.52, s * 0.52)
+            cutout_path = QPainterPath()
+            cutout_path.addEllipse(w * 0.38, h * 0.16, s * 0.45, s * 0.45)
+            p.drawPath(moon_path.subtracted(cutout_path))
         elif self._kind == "partly_cloudy":
             draw_sun(w * 0.65, h * 0.34, s * 0.17)
             draw_cloud(w * 0.08, h * 0.22, s / 72.0, "#F1F3F5")
@@ -574,6 +587,16 @@ class WeatherAppModule(BaseModuleScreen):
 
         submit_task(_query, on_success=self._render_saved_cities)
 
+    def remove_saved_city(self, city_id: int) -> None:
+        """Delete a city from the SQLite saved cities list and refresh chips."""
+        def _delete() -> list[dict[str, Any]]:
+            self.db.execute("DELETE FROM weather_saved_cities WHERE id = ?", (int(city_id),))
+            return self.db.query_all(
+                "SELECT id, name, latitude, longitude, country FROM weather_saved_cities ORDER BY id ASC"
+            )
+
+        submit_task(_delete, on_success=self._render_saved_cities)
+
     def _render_saved_cities(self, rows: list[dict[str, Any]]) -> None:
         while self._saved_strip_layout.count() > 0:
             item = self._saved_strip_layout.takeAt(0)
@@ -581,14 +604,33 @@ class WeatherAppModule(BaseModuleScreen):
                 item.widget().deleteLater()
 
         for row in rows:
+            chip = QFrame()
+            chip.setObjectName("SegmentedSwitch")
+            chip_l = QHBoxLayout(chip)
+            chip_l.setContentsMargins(6, 2, 4, 2)
+            chip_l.setSpacing(2)
+
             btn = QPushButton(f"{row['name']}")
+            btn.setFlat(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet("border: none; padding: 2px 4px; background: transparent;")
             btn.clicked.connect(
                 lambda _c=False, r=row: self.select_city(
                     str(r["name"]), float(r["latitude"]), float(r["longitude"]), str(r.get("country", ""))
                 )
             )
-            self._saved_strip_layout.addWidget(btn)
+            rm_btn = QPushButton("×")
+            rm_btn.setFlat(True)
+            rm_btn.setFixedSize(20, 20)
+            rm_btn.setToolTip(f"Remove {row['name']}")
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.setStyleSheet("border: none; padding: 0px; font-weight: 700; background: transparent;")
+            cid = int(row["id"])
+            rm_btn.clicked.connect(lambda _c=False, c_id=cid: self.remove_saved_city(c_id))
+
+            chip_l.addWidget(btn)
+            chip_l.addWidget(rm_btn)
+            self._saved_strip_layout.addWidget(chip)
         self._saved_strip_layout.addStretch(1)
 
     def _render_payload(self, data: dict[str, Any]) -> None:
@@ -662,13 +704,13 @@ class WeatherAppModule(BaseModuleScreen):
         if d_mins and d_maxs:
             week_min = min(float(x) for x in d_mins)
             week_max = max(float(x) for x in d_maxs)
-            for dt_str, d_min, d_max, d_code in zip(d_times, d_mins, d_maxs, d_codes):
+            for idx, (dt_str, d_min, d_max, d_code) in enumerate(zip(d_times, d_mins, d_maxs, d_codes)):
                 row_w = QWidget()
                 rl = QHBoxLayout(row_w)
                 rl.setContentsMargins(4, 2, 4, 2)
                 rl.setSpacing(12)
-                day_lbl = QLabel(str(dt_str))
-                day_lbl.setFixedWidth(96)
+                day_lbl = QLabel(format_forecast_weekday(str(dt_str), idx))
+                day_lbl.setFixedWidth(108)
                 d_icon = VectorWeatherIcon(size=22)
                 d_desc, d_kind = wmo_code_info(int(d_code or 0), True)
                 d_icon.set_condition(d_kind)

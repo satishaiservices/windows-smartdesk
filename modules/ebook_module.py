@@ -23,19 +23,24 @@ import numpy as np
 import openpyxl
 import pptx
 import pymupdf
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -336,12 +341,14 @@ def apply_reading_tint(qimg: QImage, reading_mode: str, night_mode: bool = False
 
 
 class AnnotatedPageCanvas(QWidget):
-    """Interactive page surface supporting word lookup, highlights, pen/pencil ink, and comments."""
+    """Interactive page surface supporting word lookup, press-and-hold, highlights, pen/pencil ink, and comments."""
 
     word_double_clicked = Signal(float, float)
+    word_held = Signal(float, float)
     highlight_added = Signal(dict)
     ink_stroke_added = Signal(dict)
     comment_requested = Signal(float, float)
+    comment_clicked = Signal(int)
     erase_requested = Signal(float, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -361,6 +368,25 @@ class AnnotatedPageCanvas(QWidget):
         self._drag_start = QPointF()
         self._drag_end = QPointF()
         self._active_points: list[tuple[float, float]] = []
+
+        self._hold_pos = QPointF()
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(500)
+        self._hold_timer.timeout.connect(self._on_hold_timeout)
+
+    def _on_hold_timeout(self) -> None:
+        if self._tool == "Select":
+            px, py = self._to_pdf_coords(self._hold_pos)
+            self.word_held.emit(px, py)
+
+    def _hit_test_comment(self, pt: QPointF) -> int | None:
+        for idx, note in enumerate(self._page_comments):
+            nx = float(note["x"]) * self._scale
+            ny = float(note["y"]) * self._scale
+            if abs(pt.x() - nx) <= 14 and abs(pt.y() - ny) <= 14:
+                return idx
+        return None
 
     def set_page_pixmap(self, pixmap: QPixmap, scale: float) -> None:
         self._pixmap = pixmap
@@ -395,6 +421,7 @@ class AnnotatedPageCanvas(QWidget):
         return (pt.x() / self._scale, pt.y() / self._scale)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        self._hold_timer.stop()
         if self._tool == "Select" and event.button() == Qt.MouseButton.LeftButton:
             px, py = self._to_pdf_coords(event.position())
             self.word_double_clicked.emit(px, py)
@@ -405,6 +432,15 @@ class AnnotatedPageCanvas(QWidget):
             return
         pt = event.position()
         px, py = self._to_pdf_coords(pt)
+        if self._tool in ("Select", "Comment"):
+            hit_idx = self._hit_test_comment(pt)
+            if hit_idx is not None:
+                self.comment_clicked.emit(hit_idx)
+                return
+        if self._tool == "Select":
+            self._hold_pos = pt
+            self._hold_timer.start()
+            return
         if self._tool == "Comment":
             self.comment_requested.emit(px, py)
             return
@@ -419,6 +455,9 @@ class AnnotatedPageCanvas(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._hold_timer.isActive():
+            if (event.position() - self._hold_pos).manhattanLength() > 6:
+                self._hold_timer.stop()
         if not self._dragging:
             return
         pt = event.position()
@@ -431,6 +470,7 @@ class AnnotatedPageCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._hold_timer.stop()
         if not self._dragging or event.button() != Qt.MouseButton.LeftButton:
             return
         self._dragging = False
@@ -604,9 +644,11 @@ class EbookReaderModule(BaseModuleScreen):
         self._highlight_undo_stack: list[tuple[str, dict[str, Any]]] = []
         self._annotation_undo_stack: list[tuple[str, str, dict[str, Any]]] = []
         self._save_lock = threading.Lock()
+        self._doc_lock = threading.RLock()
         self._save_seq = 0
         self._latest_written_seq = 0
         self._dirty_since_load = False
+        self._doc_generation = 0
 
         self._bw_btn: QPushButton | None = None
         self._sepia_btn: QPushButton | None = None
@@ -662,6 +704,12 @@ class EbookReaderModule(BaseModuleScreen):
         tb = QHBoxLayout(toolbar)
         tb.setContentsMargins(10, 6, 10, 6)
         tb.setSpacing(6)
+
+        self._toc_btn = QPushButton("TOC")
+        self._toc_btn.setObjectName("EbookTocToggleBtn")
+        self._toc_btn.setCheckable(True)
+        self._toc_btn.clicked.connect(lambda checked: self._toc_drawer.setVisible(checked))
+        tb.addWidget(self._toc_btn)
 
         for tool_name in ("Select", "Highlight", "Pen", "Pencil", "Comment", "Eraser"):
             btn = QPushButton(tool_name)
@@ -747,19 +795,42 @@ class EbookReaderModule(BaseModuleScreen):
         nav_bar.addWidget(next_btn)
         root.addLayout(nav_bar)
 
-        # Scrollable Page Canvas
+        # Collapsible TOC Drawer + Scrollable Page Canvas
+        self._content_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self._toc_drawer = QFrame()
+        self._toc_drawer.setObjectName("PanelSurface")
+        self._toc_drawer.setMinimumWidth(200)
+        self._toc_drawer.setMaximumWidth(280)
+        self._toc_drawer.setVisible(False)
+        toc_layout = QVBoxLayout(self._toc_drawer)
+        toc_layout.setContentsMargins(10, 10, 10, 10)
+        toc_layout.setSpacing(6)
+        toc_hdr = QLabel("Table of Contents")
+        toc_hdr.setObjectName("SecondaryLabel")
+        toc_layout.addWidget(toc_hdr)
+        self._toc_list = QListWidget()
+        self._toc_list.setObjectName("EbookTocList")
+        self._toc_list.itemClicked.connect(self._on_toc_item_clicked)
+        toc_layout.addWidget(self._toc_list, 1)
+        self._content_splitter.addWidget(self._toc_drawer)
+
         self._scroll_area = QScrollArea()
         self._scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._scroll_area.setWidgetResizable(False)
 
         self._canvas = AnnotatedPageCanvas()
         self._canvas.word_double_clicked.connect(self._on_page_word_double_clicked)
+        self._canvas.word_held.connect(self._on_page_word_double_clicked)
         self._canvas.highlight_added.connect(self._on_highlight_added)
         self._canvas.ink_stroke_added.connect(self._on_ink_stroke_added)
         self._canvas.comment_requested.connect(self._on_comment_requested)
+        self._canvas.comment_clicked.connect(self._on_comment_clicked)
         self._canvas.erase_requested.connect(self._on_erase_requested)
         self._scroll_area.setWidget(self._canvas)
-        root.addWidget(self._scroll_area, 1)
+        self._content_splitter.addWidget(self._scroll_area)
+        self._content_splitter.setSizes([230, 760])
+        root.addWidget(self._content_splitter, 1)
 
         # Floating Dictionary Card
         self._dict_card = DictionaryCard()
@@ -813,9 +884,11 @@ class EbookReaderModule(BaseModuleScreen):
         self._attach_document(file_key, title, doc)
 
     def _attach_document(self, file_key: str, title: str, doc: pymupdf.Document) -> None:
-        if self._doc is not None:
-            self._doc.close()
-        self._doc = doc
+        with self._doc_lock:
+            if self._doc is not None:
+                self._doc.close()
+            self._doc = doc
+            self._doc_generation += 1
         self._current_file = file_key
         self._current_title = title
         self._book_title_lbl.setText(title)
@@ -828,6 +901,8 @@ class EbookReaderModule(BaseModuleScreen):
         self._annotation_undo_stack.clear()
         self._dirty_since_load = False
 
+        self._populate_toc(doc)
+
         total = max(1, len(doc))
         self._page_spin.blockSignals(True)
         self._page_spin.setMaximum(total)
@@ -838,6 +913,28 @@ class EbookReaderModule(BaseModuleScreen):
 
         self._load_book_state_async()
         self._render_current_page()
+
+    def _populate_toc(self, doc: pymupdf.Document) -> None:
+        self._toc_list.clear()
+        try:
+            toc = doc.get_toc(simple=True)
+        except Exception:  # noqa: BLE001
+            toc = []
+        if not toc:
+            empty_item = QListWidgetItem("(No Table of Contents)")
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._toc_list.addItem(empty_item)
+            return
+        for level, title, page_1based in toc:
+            indent = "  " * max(0, int(level) - 1)
+            item = QListWidgetItem(f"{indent}{title}  (p. {page_1based})")
+            item.setData(Qt.ItemDataRole.UserRole, max(0, int(page_1based) - 1))
+            self._toc_list.addItem(item)
+
+    def _on_toc_item_clicked(self, item: QListWidgetItem) -> None:
+        target = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(target, int):
+            self.go_to_page(target)
 
     @property
     def reading_mode(self) -> str:
@@ -887,6 +984,24 @@ class EbookReaderModule(BaseModuleScreen):
         self._update_bookmark_ui()
         self._save_book_state_async()
 
+    def _render_page_qimage(
+        self,
+        page_idx: int,
+        zoom: float,
+        reading_mode: str,
+        night_variant: bool,
+        expected_gen: int | None = None,
+    ) -> QImage | None:
+        with self._doc_lock:
+            if self._doc is None or not (0 <= page_idx < len(self._doc)):
+                return None
+            if expected_gen is not None and self._doc_generation != expected_gen:
+                return None
+            page = self._doc[page_idx]
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        return apply_reading_tint(qimg, reading_mode, night_mode=night_variant)
+
     def _render_current_page(self) -> None:
         if self._doc is None or len(self._doc) == 0:
             return
@@ -896,10 +1011,11 @@ class EbookReaderModule(BaseModuleScreen):
         if pixmap is not None:
             self._page_cache.move_to_end(cache_key)
         else:
-            page = self._doc[self._current_page]
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(self._zoom, self._zoom), alpha=False)
-            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
-            tinted = apply_reading_tint(qimg, self._reading_mode, night_mode=self._night_variant)
+            tinted = self._render_page_qimage(
+                self._current_page, self._zoom, self._reading_mode, self._night_variant
+            )
+            if tinted is None:
+                return
             pixmap = QPixmap.fromImage(tinted)
             self._page_cache[cache_key] = pixmap
             while len(self._page_cache) > MAX_PAGE_CACHE:
@@ -913,6 +1029,43 @@ class EbookReaderModule(BaseModuleScreen):
             self._comments.get(pkey, []),
         )
         self._update_bookmark_ui()
+        self._schedule_adjacent_prewarm(zoom_bucket)
+
+    def _schedule_adjacent_prewarm(self, zoom_bucket: int) -> None:
+        with self._doc_lock:
+            if self._doc is None:
+                return
+            total = len(self._doc)
+            gen = self._doc_generation
+        zoom = self._zoom
+        mode = self._reading_mode
+        night = self._night_variant
+        targets = [
+            p for p in (self._current_page - 1, self._current_page + 1)
+            if 0 <= p < total and (p, zoom_bucket, mode, night) not in self._page_cache
+        ]
+        if not targets:
+            return
+
+        def _prewarm() -> list[tuple[int, int, str, bool, QImage]]:
+            rendered: list[tuple[int, int, str, bool, QImage]] = []
+            for p_idx in targets:
+                qimg = self._render_page_qimage(p_idx, zoom, mode, night, expected_gen=gen)
+                if qimg is not None:
+                    rendered.append((p_idx, zoom_bucket, mode, night, qimg))
+            return rendered
+
+        submit_task(_prewarm, on_success=self._on_prewarmed_pages)
+
+    def _on_prewarmed_pages(self, items: list[tuple[int, int, str, bool, QImage]]) -> None:
+        for p_idx, zb, mode, night, qimg in items:
+            if zb != int(round(self._zoom * 100)) or mode != self._reading_mode or night != self._night_variant:
+                continue
+            key = (p_idx, zb, mode, night)
+            if key not in self._page_cache:
+                self._page_cache[key] = QPixmap.fromImage(qimg)
+                while len(self._page_cache) > MAX_PAGE_CACHE:
+                    self._page_cache.popitem(last=False)
 
     # Annotations & Undo
     def _on_highlight_added(self, item: dict[str, Any]) -> None:
@@ -939,6 +1092,60 @@ class EbookReaderModule(BaseModuleScreen):
         self._annotation_undo_stack.append(("comment", pkey, note))
         self._render_current_page()
         self._save_book_state_async()
+
+    def _on_comment_clicked(self, comment_idx: int) -> None:
+        pkey = str(self._current_page)
+        notes = self._comments.get(pkey, [])
+        if not (0 <= comment_idx < len(notes)):
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Page {self._current_page + 1} Note")
+        dlg.setMinimumWidth(360)
+        dl = QVBoxLayout(dlg)
+        editor = QTextEdit()
+        editor.setPlainText(str(notes[comment_idx].get("text", "")))
+        editor.setMaximumHeight(140)
+        dl.addWidget(editor)
+
+        btn_row = QHBoxLayout()
+        del_btn = QPushButton("Delete Comment")
+        cancel_btn = QPushButton("Cancel")
+        save_btn = QPushButton("Save")
+        save_btn.setObjectName("AccentButton")
+        btn_row.addWidget(del_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(save_btn)
+        dl.addLayout(btn_row)
+
+        def _do_save() -> None:
+            self.edit_comment(self._current_page, comment_idx, editor.toPlainText().strip())
+            dlg.accept()
+
+        def _do_delete() -> None:
+            self.delete_comment(self._current_page, comment_idx)
+            dlg.accept()
+
+        save_btn.clicked.connect(_do_save)
+        del_btn.clicked.connect(_do_delete)
+        cancel_btn.clicked.connect(dlg.reject)
+        dlg.exec()
+
+    def edit_comment(self, page_idx: int, comment_idx: int, new_text: str) -> None:
+        pkey = str(page_idx)
+        notes = self._comments.get(pkey, [])
+        if 0 <= comment_idx < len(notes) and new_text.strip():
+            notes[comment_idx]["text"] = new_text.strip()
+            self._render_current_page()
+            self._save_book_state_async()
+
+    def delete_comment(self, page_idx: int, comment_idx: int) -> None:
+        pkey = str(page_idx)
+        notes = self._comments.get(pkey, [])
+        if 0 <= comment_idx < len(notes):
+            notes.pop(comment_idx)
+            self._render_current_page()
+            self._save_book_state_async()
 
     def _on_erase_requested(self, px: float, py: float) -> None:
         pkey = str(self._current_page)
