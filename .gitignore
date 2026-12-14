@@ -1,0 +1,28 @@
+# Windows / OS files
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
+*.lnk
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temporary files
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Editor / IDE directories
+.vscode/
+.idea/
+*.swp
+*.swo
