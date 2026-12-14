@@ -62,7 +62,14 @@ jobs:
         run: pip-audit
 
       - name: Run Automated QA & Security Suite
-        run: pytest -v --tb=short
+        shell: pwsh
+        run: |
+          pytest -v --tb=short --junitxml=pytest-results.xml
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0 -and (Test-Path "pytest-results.xml")) {
+            python -c "import xml.etree.ElementTree as ET; root = ET.parse('pytest-results.xml').getroot(); [print('::error title=' + tc.attrib.get('name','') + '::' + (el.attrib.get('message','') + ' | ' + (el.text or '')).replace('\r','').replace('\n',' ')[:1500]) for tc in root.iter('testcase') for el in tc if el.tag in ('failure','error')]"
+          }
+          exit $rc
 
       - name: Compile SmartDesk executable with PyInstaller
         run: pyinstaller packaging/smartdesk.spec --noconfirm
