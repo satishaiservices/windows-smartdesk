@@ -1,0 +1,106 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate and verify assets
+        shell: pwsh
+        run: |
+          python assets/generate_icons.py
+          $requiredIcons = @(
+            "smartdesk_parent",
+            "radio",
+            "calculator",
+            "recorder",
+            "ebook",
+            "weather",
+            "notes"
+          )
+          foreach ($name in $requiredIcons) {
+            if (-not (Test-Path "assets/icons/$name.ico")) { throw "Missing assets/icons/$name.ico" }
+            if (-not (Test-Path "assets/icons/$name.png")) { throw "Missing assets/icons/$name.png" }
+          }
+          if (-not (Test-Path "assets/dictionary_120k.db")) {
+            throw "Missing assets/dictionary_120k.db"
+          }
+          Write-Host "All icons and dictionary_120k.db verified."
+
+      - name: Run Bandit security audit
+        run: bandit -r core modules ui main.py -ll
+
+      - name: Run pip-audit vulnerability scan
+        run: pip-audit
+
+      - name: Run Automated QA & Security Suite
+        run: pytest -v
+
+      - name: Compile SmartDesk executable with PyInstaller
+        run: pyinstaller packaging/smartdesk.spec --noconfirm
+
+      - name: Ensure Inno Setup is installed and compile SmartDeskSetup.exe
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $defaultIscc)) {
+              choco install innosetup -y
+            }
+            $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          iscc packaging/smartdesk_setup.iss
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "Output/SmartDeskSetup.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  SmartDeskSetup.exe" | Out-File -FilePath "Output/SmartDeskSetup.exe.sha256" -Encoding ascii
+          Get-Content "Output/SmartDeskSetup.exe.sha256"
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartDeskSetup-Windows-x64
+          path: |
+            Output/SmartDeskSetup.exe
+            Output/SmartDeskSetup.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Output/SmartDeskSetup.exe
+            Output/SmartDeskSetup.exe.sha256
+          generate_release_notes: true

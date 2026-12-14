@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-import ssl
 import tempfile
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +13,7 @@ import certifi
 import docx
 from docx.shared import Inches
 import pymupdf
+import requests
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QTextCursor
 from PySide6.QtWidgets import (
@@ -330,37 +329,35 @@ def sync_notes_remote(
     password: str = "",
 ) -> str:
     """Sync serialized notes to GitHub Gist or WebDAV endpoint in background thread."""
-    ssl_ctx = create_secure_ssl_context()
-    body_bytes = json.dumps({"synced_at": datetime.now(timezone.utc).isoformat(), "notes": notes_payload}, indent=2).encode("utf-8")
+    body_text = json.dumps(
+        {"synced_at": datetime.now(timezone.utc).isoformat(), "notes": notes_payload},
+        indent=2,
+    )
 
     if provider == "GitHub Gist":
         gist_id = endpoint_or_gist_id.strip()
         token = token_or_user.strip()
         if not token:
             raise ValueError("GitHub Gist token is required")
-        payload = json.dumps(
-            {
-                "description": "SmartDesk Notes Sync",
-                "public": False,
-                "files": {"smartdesk_notes.json": {"content": body_bytes.decode("utf-8")}},
-            }
-        ).encode("utf-8")
+        payload = {
+            "description": "SmartDesk Notes Sync",
+            "public": False,
+            "files": {"smartdesk_notes.json": {"content": body_text}},
+        }
         raw_url = f"https://api.github.com/gists/{gist_id}" if gist_id else "https://api.github.com/gists"
         url = enforce_https_url(raw_url)
-        method = "PATCH" if gist_id else "POST"
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "User-Agent": "SmartDesk-Notes/1.0",
-            },
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "SmartDesk-Notes/1.0",
+        }
+        resp = (
+            requests.patch(url, json=payload, headers=headers, verify=certifi.where(), timeout=8)
+            if gist_id
+            else requests.post(url, json=payload, headers=headers, verify=certifi.where(), timeout=8)
         )
-        with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
+        resp.raise_for_status()
+        res = resp.json()
         return f"Synced to Gist {res.get('id', gist_id)}"
 
     # Custom WebDAV PUT endpoint
@@ -369,9 +366,15 @@ def sync_notes_remote(
     if token_or_user:
         creds = base64.b64encode(f"{token_or_user}:{password}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {creds}"
-    req = urllib.request.Request(dav_url, data=body_bytes, method="PUT", headers=headers)
-    with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as resp:
-        return f"WebDAV Sync HTTP {getattr(resp, 'status', 200)}"
+    resp = requests.put(
+        dav_url,
+        data=body_text.encode("utf-8"),
+        headers=headers,
+        verify=certifi.where(),
+        timeout=8,
+    )
+    resp.raise_for_status()
+    return f"WebDAV Sync HTTP {resp.status_code}"
 
 
 class NotesChecklistsModule(BaseModuleScreen):

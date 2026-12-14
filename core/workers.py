@@ -6,6 +6,7 @@ import threading
 import traceback
 from typing import Any, Callable
 
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Qt, Signal, Slot
 
 
@@ -30,6 +31,16 @@ class WorkerSignals(QObject):
         self._owner = owner
         self._on_success = on_success
         self._on_error = on_error
+        self._cancelled = False
+        self._receivers: list[QObject] = []
+
+        for cb in (on_success, on_error):
+            if cb is None:
+                continue
+            target = getattr(cb, "__self__", None)
+            if isinstance(target, QObject):
+                self._receivers.append(target)
+                target.destroyed.connect(self._mark_cancelled)
 
         conn_type = (
             Qt.ConnectionType.QueuedConnection
@@ -39,10 +50,19 @@ class WorkerSignals(QObject):
         self.finished.connect(self._handle_finished, conn_type)
         self.error.connect(self._handle_error, conn_type)
 
+    @Slot()
+    def _mark_cancelled(self) -> None:
+        self._cancelled = True
+
+    def _can_deliver(self) -> bool:
+        if self._cancelled:
+            return False
+        return all(shiboken6.isValid(r) for r in self._receivers)
+
     @Slot(object)
     def _handle_finished(self, result: object) -> None:
         try:
-            if self._on_success is not None:
+            if self._on_success is not None and self._can_deliver():
                 self._on_success(result)
         finally:
             self._release_owner()
@@ -50,7 +70,7 @@ class WorkerSignals(QObject):
     @Slot(str)
     def _handle_error(self, detail: str) -> None:
         try:
-            if self._on_error is not None:
+            if self._on_error is not None and self._can_deliver():
                 self._on_error(detail)
         finally:
             self._release_owner()

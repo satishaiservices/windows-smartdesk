@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.paths import get_user_data_dir
 from core.security import sanitize_file_path
 from core.theme_manager import ThemePalette
 from core.workers import submit_task
@@ -51,7 +52,7 @@ except Exception:  # noqa: BLE001
     HAS_MULTIMEDIA = False
 
 
-RECORDINGS_DIR = Path(__file__).resolve().parent.parent / "data" / "recordings"
+RECORDINGS_DIR = get_user_data_dir() / "recordings"
 SAMPLE_RATE = 48_000
 CHANNELS = 1
 

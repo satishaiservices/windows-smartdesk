@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QCoreApplication, QThreadPool, Qt
 from PySide6.QtGui import QCloseEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.paths import get_icons_dir
 from core.theme_manager import ThemeManager, ThemePalette
 from modules.base import BaseModuleScreen
 from modules.calculator_module import CalculatorModule
@@ -31,7 +32,7 @@ from ui.about_dialog import AboutDialog
 from ui.widgets import ModeSegmentedToggle, ModuleCard, ThemeSelectorCombo
 
 
-ICONS_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
+ICONS_DIR = get_icons_dir()
 PARENT_ICO = ICONS_DIR / "smartdesk_parent.ico"
 PARENT_PNG = ICONS_DIR / "smartdesk_parent.png"
 
@@ -371,6 +372,8 @@ class SmartDeskWindow(QMainWindow):
         for module in self.modules.values():
             module.shutdown()
         QThreadPool.globalInstance().waitForDone(3000)
+        if QCoreApplication.instance() is not None:
+            QCoreApplication.processEvents()
         self.db.flush_and_close()
 
     def closeEvent(self, event: QCloseEvent) -> None:

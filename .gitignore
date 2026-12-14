@@ -43,4 +43,5 @@ data/
 *.db-shm
 build/
 dist/
+Output/
 

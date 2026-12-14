@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.paths import get_user_data_dir
 from core.security import validate_sql_identifier
 
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "smartdesk.db"
+DEFAULT_DB_PATH = get_user_data_dir() / "smartdesk.db"
 ALLOWED_TABLES = frozenset(
     {
         "settings",

@@ -8,10 +8,11 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
 from core.database import DatabaseManager
+from core.paths import get_icons_dir
 from core.theme_manager import ThemePalette
 
 
-ICONS_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
+ICONS_DIR = get_icons_dir()
 
 
 class BaseModuleScreen(QWidget):

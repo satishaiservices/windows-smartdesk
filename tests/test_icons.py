@@ -40,7 +40,7 @@ def test_zero_forbidden_brand_or_model_names() -> None:
     for path in ROOT_DIR.rglob("*"):
         if not path.is_file():
             continue
-        if any(part in {".venv", ".git", "__pycache__", ".pytest_cache"} for part in path.parts):
+        if any(part in {".venv", ".git", "__pycache__", ".pytest_cache", "build", "dist", "Output"} for part in path.parts):
             continue
         if path.suffix.lower() not in {".py", ".md", ".toml", ".txt"}:
             continue

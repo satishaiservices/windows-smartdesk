@@ -354,7 +354,7 @@ def test_qa_security_sql_injection_path_traversal_tls_and_secrets(tmp_path: Path
         re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     )
     for src in ROOT_DIR.rglob("*.py"):
-        if any(p in {".venv", ".git", "__pycache__"} for p in src.parts):
+        if any(p in {".venv", ".git", "__pycache__", "build", "dist", "Output"} for p in src.parts):
             continue
         if src.resolve() == Path(__file__).resolve():
             continue

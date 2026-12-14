@@ -40,13 +40,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.paths import get_dictionary_db_path
 from core.security import create_secure_ssl_context, enforce_https_url, sanitize_file_path
 from core.theme_manager import ThemePalette
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
 
-DICTIONARY_DB_PATH = Path(__file__).resolve().parent.parent / "assets" / "dictionary_120k.db"
+DICTIONARY_DB_PATH = get_dictionary_db_path()
 MAX_PAGE_CACHE = 16
 
 HIGHLIGHT_COLORS: list[tuple[str, str]] = [
