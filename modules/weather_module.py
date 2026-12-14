@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.security import create_secure_ssl_context, enforce_https_url
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -192,10 +193,10 @@ class OpenMeteoClient:
 
     def __init__(self, opener: Callable[..., Any] | None = None) -> None:
         self._opener = opener or urllib.request.urlopen
-        self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        self._ssl_ctx = create_secure_ssl_context()
 
     def search_locations(self, query: str, count: int = 8) -> list[dict[str, Any]]:
-        url = (
+        url = enforce_https_url(
             "https://geocoding-api.open-meteo.com/v1/search?"
             + urllib.parse.urlencode({"name": query, "count": count, "language": "en", "format": "json"})
         )
@@ -205,7 +206,7 @@ class OpenMeteoClient:
         return list(data.get("results") or [])
 
     def fetch_forecast(self, name: str, lat: float, lon: float, country: str = "") -> dict[str, Any]:
-        url = (
+        url = enforce_https_url(
             "https://api.open-meteo.com/v1/forecast?"
             + urllib.parse.urlencode(
                 {

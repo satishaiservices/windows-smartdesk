@@ -9,6 +9,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from core.app_shell import PARENT_ICO, SmartDeskWindow
+from core.security import harden_windows_dll_search
 
 
 def _configure_windows_app_id() -> None:
@@ -23,6 +24,7 @@ def _configure_windows_app_id() -> None:
 
 
 def main() -> int:
+    harden_windows_dll_search()
     _configure_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("SmartDesk")

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.security import create_secure_ssl_context, enforce_https_url
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -158,7 +159,7 @@ class RadioBrowserClient:
         self._rr_index = 0
         self._opener = opener or urllib.request.urlopen
         self._dns_resolver = dns_resolver or socket.getaddrinfo
-        self._ssl_context = ssl.create_default_context(cafile=certifi.where())
+        self._ssl_context = create_secure_ssl_context()
         self.last_mirror_used: str | None = None
 
     def _next_mirror_sequence(self) -> list[str]:
@@ -176,7 +177,7 @@ class RadioBrowserClient:
             try:
                 # Verify DNS resolution before attempting HTTPS connection
                 self._dns_resolver(mirror, 443, type=socket.SOCK_STREAM)
-                url = f"https://{mirror}{path}{suffix}"
+                url = enforce_https_url(f"https://{mirror}{path}{suffix}")
                 req = urllib.request.Request(
                     url,
                     headers={

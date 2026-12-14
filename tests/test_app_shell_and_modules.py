@@ -14,7 +14,7 @@ from ui.widgets import ThemeSelectorCombo
 def test_parent_child_lifecycle_and_background_preservation(qapp, tmp_path: Path) -> None:  # noqa: ANN001
     _ = qapp
     db = DatabaseManager(tmp_path / "app.db")
-    win = SmartDeskWindow(db=db)
+    win = SmartDeskWindow(db=db, enable_multimedia=False)
     try:
         assert win.windowTitle() == "SmartDesk"
         assert not win.is_child_active()

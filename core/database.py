@@ -8,8 +8,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.security import validate_sql_identifier
+
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "smartdesk.db"
+ALLOWED_TABLES = frozenset(
+    {
+        "settings",
+        "radio_stations",
+        "radio_favorites",
+        "calculator_history",
+        "recordings",
+        "ebook_progress",
+        "weather_cache",
+        "weather_saved_cities",
+        "notes",
+    }
+)
 
 
 class DatabaseManager:
@@ -152,13 +167,15 @@ class DatabaseManager:
             self._conn.commit()
 
     def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
+        safe_table = validate_sql_identifier(table, ALLOWED_TABLES)
         existing = {
             str(row["name"])
-            for row in self._conn.execute(f"PRAGMA table_info({table});").fetchall()
+            for row in self._conn.execute(f"PRAGMA table_info({safe_table});").fetchall()
         }
         for col_name, col_def in columns.items():
-            if col_name not in existing:
-                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def};")
+            safe_col = validate_sql_identifier(col_name)
+            if safe_col not in existing:
+                self._conn.execute(f"ALTER TABLE {safe_table} ADD COLUMN {safe_col} {col_def};")
 
     @staticmethod
     def _utc_now() -> str:

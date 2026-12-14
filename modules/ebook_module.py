@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.security import create_secure_ssl_context, enforce_https_url, sanitize_file_path
 from core.theme_manager import ThemePalette
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
@@ -118,6 +119,10 @@ def _render_html_to_pdf_bytes(html_body: str, title: str = "Document") -> bytes:
 
 def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
     """Parse DOCX, XLSX, PPTX, TXT, or MD natively and convert into paginated PDF bytes."""
+    file_path = sanitize_file_path(
+        file_path,
+        allowed_extensions=(".docx", ".xlsx", ".xlsm", ".pptx", ".txt", ".md"),
+    )
     ext = file_path.suffix.lower()
     if ext == ".docx":
         doc = docx.Document(str(file_path))
@@ -203,7 +208,7 @@ class OfflineDictionaryService:
     ) -> None:
         self.db_path = Path(db_path)
         self._opener = opener or urllib.request.urlopen
-        self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        self._ssl_ctx = create_secure_ssl_context()
 
     @staticmethod
     def normalize_word(raw: str) -> str:
@@ -249,7 +254,9 @@ class OfflineDictionaryService:
         clean = self.normalize_word(word)
         if not clean:
             return None
-        url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{urllib.parse.quote(clean)}"
+        url = enforce_https_url(
+            f"https://api.dictionaryapi.dev/api/v2/entries/en/{urllib.parse.quote(clean)}"
+        )
         req = urllib.request.Request(url, headers={"User-Agent": "SmartDesk-Dictionary/1.0"})
         with self._opener(req, context=self._ssl_ctx, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -767,14 +774,18 @@ class EbookReaderModule(BaseModuleScreen):
             self.load_file(Path(path_str))
 
     def load_file(self, file_path: Path) -> None:
-        ext = file_path.suffix.lower()
-        self._book_title_lbl.setText(f"Loading {file_path.name}...")
+        safe_path = sanitize_file_path(
+            file_path,
+            allowed_extensions=(".pdf", ".epub", ".docx", ".xlsx", ".xlsm", ".pptx", ".txt", ".md"),
+        )
+        ext = safe_path.suffix.lower()
+        self._book_title_lbl.setText(f"Loading {safe_path.name}...")
 
         def _load() -> tuple[str, str, bytes | None]:
             if ext in (".pdf", ".epub"):
-                return str(file_path), file_path.name, None
-            pdf_bytes = convert_office_or_text_to_pdf_bytes(file_path)
-            return str(file_path), file_path.name, pdf_bytes
+                return str(safe_path), safe_path.name, None
+            pdf_bytes = convert_office_or_text_to_pdf_bytes(safe_path)
+            return str(safe_path), safe_path.name, pdf_bytes
 
         def _done(res: tuple[str, str, bytes | None]) -> None:
             path_s, title, pdf_bytes = res
@@ -1005,6 +1016,7 @@ class EbookReaderModule(BaseModuleScreen):
     def export_annotated_pdf(self, dest_path: Path) -> Path:
         if self._doc is None:
             raise RuntimeError("No document loaded")
+        safe_dest = sanitize_file_path(dest_path, allowed_extensions=(".pdf",))
         out_doc = pymupdf.open()
         out_doc.insert_pdf(self._doc)
 
@@ -1039,10 +1051,10 @@ class EbookReaderModule(BaseModuleScreen):
                     annot = page.add_text_annot((note["x"], note["y"]), note["text"])
                     annot.update()
 
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        out_doc.save(str(dest_path), deflate=True, garbage=3)
+        safe_dest.parent.mkdir(parents=True, exist_ok=True)
+        out_doc.save(str(safe_dest), deflate=True, garbage=3)
         out_doc.close()
-        return dest_path
+        return safe_dest
 
     # 120K Dictionary Lookup
     def _on_page_word_double_clicked(self, px: float, py: float) -> None:

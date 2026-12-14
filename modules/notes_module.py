@@ -24,11 +24,13 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -38,6 +40,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.security import (
+    create_secure_ssl_context,
+    decrypt_note_content,
+    encrypt_note_content,
+    enforce_https_url,
+    is_encrypted_note,
+    sanitize_file_path,
+)
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -225,6 +235,7 @@ class NoteInkCanvas(QWidget):
 
 
 def export_note_to_txt(note: dict[str, Any], dest_path: Path) -> Path:
+    safe_dest = sanitize_file_path(dest_path, allowed_extensions=(".txt",))
     lines = [str(note.get("title") or "Untitled Note"), "=" * 40]
     if note.get("note_type") == "Checklist":
         for item in note.get("checklist", []):
@@ -233,9 +244,9 @@ def export_note_to_txt(note: dict[str, Any], dest_path: Path) -> Path:
             lines.append(f"[{mark}] ({prio}) {item.get('text', '')}")
     else:
         lines.append(str(note.get("content") or ""))
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    dest_path.write_text("\n".join(lines), encoding="utf-8")
-    return dest_path
+    safe_dest.parent.mkdir(parents=True, exist_ok=True)
+    safe_dest.write_text("\n".join(lines), encoding="utf-8")
+    return safe_dest
 
 
 def export_note_to_docx(
@@ -243,6 +254,7 @@ def export_note_to_docx(
     dest_path: Path,
     ink_png_bytes: bytes | None = None,
 ) -> Path:
+    safe_dest = sanitize_file_path(dest_path, allowed_extensions=(".docx",))
     document = docx.Document()
     document.add_heading(str(note.get("title") or "Untitled Note"), level=1)
     if note.get("note_type") == "Checklist":
@@ -265,9 +277,9 @@ def export_note_to_docx(
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    document.save(str(dest_path))
-    return dest_path
+    safe_dest.parent.mkdir(parents=True, exist_ok=True)
+    document.save(str(safe_dest))
+    return safe_dest
 
 
 def export_note_to_pdf(
@@ -275,6 +287,7 @@ def export_note_to_pdf(
     dest_path: Path,
     ink_png_bytes: bytes | None = None,
 ) -> Path:
+    safe_dest = sanitize_file_path(dest_path, allowed_extensions=(".pdf",))
     doc = pymupdf.open()
     page = doc.new_page()
     y = 54.0
@@ -303,10 +316,10 @@ def export_note_to_pdf(
             y = 54.0
         page.insert_image(pymupdf.Rect(48, y + 10, 540, y + 200), stream=ink_png_bytes)
 
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(dest_path), deflate=True)
+    safe_dest.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(safe_dest), deflate=True)
     doc.close()
-    return dest_path
+    return safe_dest
 
 
 def sync_notes_remote(
@@ -317,7 +330,7 @@ def sync_notes_remote(
     password: str = "",
 ) -> str:
     """Sync serialized notes to GitHub Gist or WebDAV endpoint in background thread."""
-    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    ssl_ctx = create_secure_ssl_context()
     body_bytes = json.dumps({"synced_at": datetime.now(timezone.utc).isoformat(), "notes": notes_payload}, indent=2).encode("utf-8")
 
     if provider == "GitHub Gist":
@@ -332,7 +345,8 @@ def sync_notes_remote(
                 "files": {"smartdesk_notes.json": {"content": body_bytes.decode("utf-8")}},
             }
         ).encode("utf-8")
-        url = f"https://api.github.com/gists/{gist_id}" if gist_id else "https://api.github.com/gists"
+        raw_url = f"https://api.github.com/gists/{gist_id}" if gist_id else "https://api.github.com/gists"
+        url = enforce_https_url(raw_url)
         method = "PATCH" if gist_id else "POST"
         req = urllib.request.Request(
             url,
@@ -350,9 +364,7 @@ def sync_notes_remote(
         return f"Synced to Gist {res.get('id', gist_id)}"
 
     # Custom WebDAV PUT endpoint
-    dav_url = endpoint_or_gist_id.strip()
-    if not dav_url:
-        raise ValueError("WebDAV URL is required")
+    dav_url = enforce_https_url(endpoint_or_gist_id.strip())
     headers = {"Content-Type": "application/json", "User-Agent": "SmartDesk-Notes/1.0"}
     if token_or_user:
         creds = base64.b64encode(f"{token_or_user}:{password}".encode("utf-8")).decode("ascii")
@@ -378,6 +390,7 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._checklist_items: list[dict[str, Any]] = []
         self._suppress_dirty = False
         self._is_syncing = False
+        self._locked_ciphertext: str | None = None
 
         # 200ms debounced auto-save
         self._autosave_timer = QTimer(self)
@@ -394,6 +407,10 @@ class NotesChecklistsModule(BaseModuleScreen):
         new_btn.setObjectName("AccentButton")
         new_btn.clicked.connect(self.create_new_note)
 
+        self._lock_btn = QPushButton("Lock")
+        self._lock_btn.setObjectName("NotesLockBtn")
+        self._lock_btn.clicked.connect(self._prompt_toggle_lock)
+
         export_btn = QPushButton("Export")
         export_menu = QMenu(export_btn)
         export_menu.addAction("Plain Text (.txt)", lambda: self.prompt_export("txt"))
@@ -404,7 +421,7 @@ class NotesChecklistsModule(BaseModuleScreen):
         sync_drawer_btn = QPushButton("Online Sync")
         sync_drawer_btn.setCheckable(True)
         sync_drawer_btn.clicked.connect(lambda checked: self._sync_drawer.setVisible(checked))
-        return [new_btn, export_btn, sync_drawer_btn]
+        return [new_btn, self._lock_btn, export_btn, sync_drawer_btn]
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -783,7 +800,19 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._color_combo.setCurrentText(color)
         self._apply_page_color_style(color)
 
-        self._body_edit.setPlainText(str(data.get("content") or ""))
+        raw_content = str(data.get("content") or "")
+        if is_encrypted_note(raw_content):
+            self._locked_ciphertext = raw_content
+            self._body_edit.setPlainText("[Locked with AES-256-GCM — Click 'Unlock' to decrypt]")
+            self._body_edit.setReadOnly(True)
+            if hasattr(self, "_lock_btn"):
+                self._lock_btn.setText("Unlock")
+        else:
+            self._locked_ciphertext = None
+            self._body_edit.setReadOnly(False)
+            self._body_edit.setPlainText(raw_content)
+            if hasattr(self, "_lock_btn"):
+                self._lock_btn.setText("Lock")
         self._update_word_count()
 
         # Restore exact cursor & scroll offset
@@ -853,10 +882,15 @@ class NotesChecklistsModule(BaseModuleScreen):
         submit_task(_delete, on_success=_done)
 
     def _collect_current_payload(self) -> dict[str, Any]:
+        content_val = (
+            self._locked_ciphertext
+            if self._locked_ciphertext is not None
+            else self._body_edit.toPlainText()
+        )
         return {
             "id": self._current_note_id,
             "title": self._title_edit.text().strip() or "Untitled Note",
-            "content": self._body_edit.toPlainText(),
+            "content": content_val,
             "note_type": self._current_note_type,
             "is_checklist": 1 if self._current_note_type == "Checklist" else 0,
             "checklist": list(self._checklist_items),
@@ -867,6 +901,52 @@ class NotesChecklistsModule(BaseModuleScreen):
             "scroll_pos": self._body_edit.verticalScrollBar().value(),
             "move_completed_bottom": 1 if self._move_done_chk.isChecked() else 0,
         }
+
+    def lock_current_note(self, passphrase: str) -> None:
+        if self._current_note_id is None or self._locked_ciphertext is not None:
+            return
+        cipher = encrypt_note_content(self._body_edit.toPlainText(), passphrase)
+        self._suppress_dirty = True
+        self._locked_ciphertext = cipher
+        self._body_edit.setPlainText("[Locked with AES-256-GCM — Click 'Unlock' to decrypt]")
+        self._body_edit.setReadOnly(True)
+        if hasattr(self, "_lock_btn"):
+            self._lock_btn.setText("Unlock")
+        self._suppress_dirty = False
+        self.flush_current_note_sync()
+
+    def unlock_current_note(self, passphrase: str) -> None:
+        if self._locked_ciphertext is None:
+            return
+        plaintext = decrypt_note_content(self._locked_ciphertext, passphrase)
+        self._suppress_dirty = True
+        self._locked_ciphertext = None
+        self._body_edit.setReadOnly(False)
+        self._body_edit.setPlainText(plaintext)
+        if hasattr(self, "_lock_btn"):
+            self._lock_btn.setText("Lock")
+        self._update_word_count()
+        self._suppress_dirty = False
+        self.flush_current_note_sync()
+
+    def _prompt_toggle_lock(self) -> None:
+        if self._current_note_id is None:
+            return
+        if self._locked_ciphertext is None:
+            pwd, ok = QInputDialog.getText(
+                self, "Encrypt Note (AES-256-GCM)", "Enter passphrase to lock note:", QLineEdit.EchoMode.Password
+            )
+            if ok and pwd:
+                self.lock_current_note(pwd)
+        else:
+            pwd, ok = QInputDialog.getText(
+                self, "Decrypt Note", "Enter passphrase to unlock note:", QLineEdit.EchoMode.Password
+            )
+            if ok and pwd:
+                try:
+                    self.unlock_current_note(pwd)
+                except ValueError:
+                    QMessageBox.warning(self, "Unlock Failed", "Incorrect passphrase.")
 
     def _mark_dirty(self) -> None:
         if self._suppress_dirty or self._current_note_id is None:

@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.security import sanitize_file_path
 from core.theme_manager import ThemePalette
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
@@ -107,22 +108,30 @@ def convert_audio_file(
     bitrate: str = "128k",
 ) -> Path:
     """Transcode a local audio file into .ogg (Opus), .m4a (AAC), or .mp3 using bundled ffmpeg."""
+    safe_src = sanitize_file_path(
+        src_path,
+        allowed_extensions=(".wav", ".ogg", ".mp3", ".m4a", ".flac"),
+    )
+    safe_dst = sanitize_file_path(
+        dst_path,
+        allowed_extensions=(".ogg", ".m4a", ".mp3"),
+    )
     fmt = target_format.lower().lstrip(".")
     if fmt not in CODEC_ARGS:
         raise ValueError(f"Unsupported target format: {target_format}")
 
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    safe_dst.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [
         ffmpeg_exe,
         "-y",
         "-i",
-        str(src_path),
+        str(safe_src),
         "-vn",
         *CODEC_ARGS[fmt],
         "-b:a",
         bitrate,
-        str(dst_path),
+        str(safe_dst),
     ]
     proc = subprocess.run(
         cmd,
@@ -132,7 +141,7 @@ def convert_audio_file(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
-    return dst_path
+    return safe_dst
 
 
 def _format_hms(seconds: int) -> str:
@@ -200,7 +209,12 @@ class SoundRecorderModule(BaseModuleScreen):
     subtitle = "Low-latency voice capture, live waveform & audio format converter"
     icon_name = "recorder"
 
-    def __init__(self, db: DatabaseManager, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        enable_multimedia: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(db, parent)
         self._mode = "Basic"  # "Basic" | "Advance"
         self._is_recording = False
@@ -217,7 +231,7 @@ class SoundRecorderModule(BaseModuleScreen):
         self._player = None
         self._audio_output = None
         self._scrubbing = False
-        if HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
+        if enable_multimedia and HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
             try:
                 self._audio_output = QAudioOutput(self)
                 self._audio_output.setVolume(0.85)
@@ -772,7 +786,7 @@ class SoundRecorderModule(BaseModuleScreen):
         if not ok or not new_stem.strip():
             return
         clean_name = f"{new_stem.strip()}{old_path.suffix}"
-        new_path = old_path.with_name(clean_name)
+        new_path = sanitize_file_path(old_path.with_name(clean_name), base_dir=old_path.parent)
         rec_id = int(data["id"])
 
         def _rename() -> list[dict]:
