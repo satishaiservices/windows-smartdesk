@@ -145,6 +145,22 @@ class DatabaseManager:
                 """
             )
             self._ensure_columns(
+                "radio_stations",
+                {
+                    "station_uuid": "TEXT NOT NULL DEFAULT ''",
+                    "country": "TEXT NOT NULL DEFAULT ''",
+                    "codec": "TEXT NOT NULL DEFAULT 'STREAM'",
+                    "bitrate": "INTEGER NOT NULL DEFAULT 0",
+                },
+            )
+            self._ensure_columns(
+                "recordings",
+                {
+                    "format": "TEXT NOT NULL DEFAULT 'ogg'",
+                    "size_bytes": "INTEGER NOT NULL DEFAULT 0",
+                },
+            )
+            self._ensure_columns(
                 "ebook_progress",
                 {
                     "current_page": "INTEGER NOT NULL DEFAULT 0",

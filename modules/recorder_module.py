@@ -17,6 +17,7 @@ import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -24,13 +25,14 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QPushButton,
     QSlider,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -43,11 +45,20 @@ from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
 try:
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimedia import (
+        QAudioFormat,
+        QAudioOutput,
+        QAudioSource,
+        QMediaDevices,
+        QMediaPlayer,
+    )
 
     HAS_MULTIMEDIA = True
 except Exception:  # noqa: BLE001
+    QAudioFormat = None  # type: ignore[assignment]
     QAudioOutput = None  # type: ignore[assignment]
+    QAudioSource = None  # type: ignore[assignment]
+    QMediaDevices = None  # type: ignore[assignment]
     QMediaPlayer = None  # type: ignore[assignment]
     HAS_MULTIMEDIA = False
 
@@ -151,6 +162,49 @@ def _format_hms(seconds: int) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
+def _format_mmss(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes <= 0:
+        return "0 KB"
+    if size_bytes < 1024 * 1024:
+        return f"{max(1, size_bytes // 1024)} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def _probe_audio_duration(file_path: Path) -> float:
+    """Estimate audio duration in seconds via wave or bundled ffmpeg stderr."""
+    if file_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(file_path), "rb") as wf:
+                frames = wf.getnframes()
+                rate = wf.getframerate() or SAMPLE_RATE
+                return float(frames) / float(rate)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [ffmpeg_exe, "-i", str(file_path)],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        for line in proc.stderr.splitlines():
+            if "Duration:" in line:
+                part = line.split("Duration:", 1)[1].split(",", 1)[0].strip()
+                hms = part.split(":")
+                if len(hms) == 3:
+                    return int(hms[0]) * 3600 + int(hms[1]) * 60 + float(hms[2])
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
 class WaveformVisualizer(QWidget):
     """Real-time vertical bar waveform display painted with QPainter."""
 
@@ -228,10 +282,15 @@ class SoundRecorderModule(BaseModuleScreen):
         self._hp_prev_x = 0.0
         self._hp_prev_y = 0.0
         self._stream: sd.InputStream | None = None
+        self._qt_audio_source = None
+        self._qt_audio_io = None
+        self._enable_multimedia = enable_multimedia
+        self._all_recording_rows: list[dict] = []
 
         self._player = None
         self._audio_output = None
         self._scrubbing = False
+        self._playing_path: str | None = None
         if enable_multimedia and HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
             try:
                 self._audio_output = QAudioOutput(self)
@@ -386,17 +445,33 @@ class SoundRecorderModule(BaseModuleScreen):
         src_row = QHBoxLayout()
         self._conv_src_input = QLineEdit()
         self._conv_src_input.setPlaceholderText("Select .wav, .ogg, .mp3, .m4a, .flac...")
+        self._conv_src_input.textChanged.connect(self._sync_default_convert_dest)
         browse_btn = QPushButton("Browse")
         browse_btn.clicked.connect(self._browse_convert_source)
         src_row.addWidget(self._conv_src_input, 1)
         src_row.addWidget(browse_btn)
         conv_form.addRow("Source File:", src_row)
 
+        dst_row = QHBoxLayout()
+        self._conv_dst_input = QLineEdit()
+        self._conv_dst_input.setObjectName("RecorderConvertDestInput")
+        self._conv_dst_input.setPlaceholderText("Output file path (auto-filled or Save As...)")
+        save_as_btn = QPushButton("Save As...")
+        save_as_btn.clicked.connect(self._browse_convert_dest)
+        dst_row.addWidget(self._conv_dst_input, 1)
+        dst_row.addWidget(save_as_btn)
+        conv_form.addRow("Destination:", dst_row)
+
         self._conv_target_fmt = QComboBox()
         self._conv_target_fmt.addItems(["ogg", "m4a", "mp3"])
+        self._conv_target_fmt.currentTextChanged.connect(lambda _t: self._sync_default_convert_dest())
         self._conv_bitrate = QComboBox()
         self._conv_bitrate.addItems(["96k", "128k", "192k", "256k", "320k"])
         self._conv_bitrate.setCurrentText("128k")
+
+        self._conv_add_lib_chk = QCheckBox("Add to Recordings Library")
+        self._conv_add_lib_chk.setObjectName("RecorderAddLibChk")
+        self._conv_add_lib_chk.setChecked(True)
 
         conv_btn_row = QHBoxLayout()
         self._conv_run_btn = QPushButton("Convert Audio")
@@ -409,13 +484,14 @@ class SoundRecorderModule(BaseModuleScreen):
 
         conv_form.addRow("Target Format:", self._conv_target_fmt)
         conv_form.addRow("Target Bitrate:", self._conv_bitrate)
+        conv_form.addRow("", self._conv_add_lib_chk)
         conv_form.addRow("", conv_btn_row)
         adv_layout.addWidget(conv_box, 1)
 
         self._advance_panel.setVisible(False)
         root.addWidget(self._advance_panel)
 
-        # Recordings Library + Inline Playback Scrub Bar
+        # Recordings Library + Search Bar + Structured Table + Inline Playback Scrub Bar
         lib_card = QFrame()
         lib_card.setObjectName("PanelSurface")
         lib_layout = QVBoxLayout(lib_card)
@@ -425,6 +501,12 @@ class SoundRecorderModule(BaseModuleScreen):
         lib_hdr_row = QHBoxLayout()
         lib_hdr = QLabel("Recordings Library")
         lib_hdr.setObjectName("SecondaryLabel")
+        self._lib_search_input = QLineEdit()
+        self._lib_search_input.setObjectName("RecorderLibrarySearch")
+        self._lib_search_input.setPlaceholderText("Search recordings...")
+        self._lib_search_input.setMaximumWidth(230)
+        self._lib_search_input.textChanged.connect(self._filter_recordings_table)
+
         rename_btn = QPushButton("Rename")
         rename_btn.clicked.connect(self.rename_selected_recording)
         reveal_btn = QPushButton("Reveal in Folder")
@@ -432,23 +514,35 @@ class SoundRecorderModule(BaseModuleScreen):
         delete_btn = QPushButton("Delete")
         delete_btn.clicked.connect(self.delete_selected_recording)
         lib_hdr_row.addWidget(lib_hdr)
+        lib_hdr_row.addSpacing(12)
+        lib_hdr_row.addWidget(self._lib_search_input)
         lib_hdr_row.addStretch(1)
         lib_hdr_row.addWidget(rename_btn)
         lib_hdr_row.addWidget(reveal_btn)
         lib_hdr_row.addWidget(delete_btn)
         lib_layout.addLayout(lib_hdr_row)
 
-        self._recordings_list = QListWidget()
-        self._recordings_list.setObjectName("RecordingsList")
-        self._recordings_list.itemDoubleClicked.connect(lambda _i: self.play_selected_recording())
-        lib_layout.addWidget(self._recordings_list, 1)
+        self._recordings_table = QTableWidget(0, 5)
+        self._recordings_table.setObjectName("RecordingsTable")
+        self._recordings_table.setHorizontalHeaderLabels(["Filename", "Format", "Duration", "Size", "Date"])
+        self._recordings_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._recordings_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._recordings_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._recordings_table.verticalHeader().setVisible(False)
+        self._recordings_table.setShowGrid(False)
+        tbl_hdr = self._recordings_table.horizontalHeader()
+        tbl_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col_idx in (1, 2, 3, 4):
+            tbl_hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.ResizeToContents)
+        self._recordings_table.itemDoubleClicked.connect(lambda _i: self.toggle_library_playback())
+        lib_layout.addWidget(self._recordings_table, 1)
 
         # Inline Audio Playback Scrub Bar
         scrub_row = QHBoxLayout()
         scrub_row.setSpacing(10)
         self._lib_play_btn = QPushButton("Play")
         self._lib_play_btn.setObjectName("AccentButton")
-        self._lib_play_btn.clicked.connect(self.play_selected_recording)
+        self._lib_play_btn.clicked.connect(self.toggle_library_playback)
 
         self._lib_stop_btn = QPushButton("Stop")
         self._lib_stop_btn.clicked.connect(self.stop_library_playback)
@@ -497,10 +591,9 @@ class SoundRecorderModule(BaseModuleScreen):
         except Exception:  # noqa: BLE001
             pass
 
-    def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
-        if not self._is_recording or self._is_paused:
+    def _process_pcm_chunk(self, chunk: np.ndarray) -> None:
+        if not self._is_recording or self._is_paused or chunk.size == 0:
             return
-        chunk = np.array(indata[:, 0], dtype=np.float32, copy=True)
         if self._mode == "Advance" and self._noise_filter_chk.isChecked():
             chunk, self._hp_prev_x, self._hp_prev_y = apply_highpass_noise_filter(
                 chunk,
@@ -511,6 +604,46 @@ class SoundRecorderModule(BaseModuleScreen):
         with self._pcm_lock:
             self._pcm_chunks.append(chunk)
             self._latest_rms = min(1.0, rms * 6.0)
+
+    def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
+        chunk = np.array(indata[:, 0], dtype=np.float32, copy=True)
+        self._process_pcm_chunk(chunk)
+
+    def _start_qaudiosource_fallback(self) -> bool:
+        """Fallback to PySide6 QAudioSource if sounddevice/PortAudio fails."""
+        if not (self._enable_multimedia and HAS_MULTIMEDIA and QAudioSource and QAudioFormat and QMediaDevices):
+            return False
+        try:
+            devices = QMediaDevices.audioInputs()
+            if not devices:
+                return False
+            dev = QMediaDevices.defaultAudioInput()
+            fmt = QAudioFormat()
+            fmt.setSampleRate(SAMPLE_RATE)
+            fmt.setChannelCount(CHANNELS)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not dev.isFormatSupported(fmt):
+                fmt = dev.preferredFormat()
+            self._qt_audio_source = QAudioSource(dev, fmt, self)
+            self._qt_audio_io = self._qt_audio_source.start()
+            if self._qt_audio_io is None:
+                self._qt_audio_source = None
+                return False
+            self._qt_audio_io.readyRead.connect(self._on_qt_audio_ready_read)
+            return True
+        except Exception:  # noqa: BLE001
+            self._qt_audio_source = None
+            self._qt_audio_io = None
+            return False
+
+    def _on_qt_audio_ready_read(self) -> None:
+        if self._qt_audio_io is None:
+            return
+        raw = bytes(self._qt_audio_io.readAll())
+        if not raw:
+            return
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        self._process_pcm_chunk(arr)
 
     def start_recording(self) -> None:
         if self._is_recording:
@@ -538,9 +671,11 @@ class SoundRecorderModule(BaseModuleScreen):
             self._stream.start()
             mic_note = ""
         except Exception:  # noqa: BLE001
-            # Graceful fallback when running without an audio input device
             self._stream = None
-            mic_note = " (no hardware mic detected)"
+            if self._start_qaudiosource_fallback():
+                mic_note = " (QtAudioSource)"
+            else:
+                mic_note = " (no hardware mic detected)"
 
         self._is_recording = True
         self._is_paused = False
@@ -589,6 +724,13 @@ class SoundRecorderModule(BaseModuleScreen):
             except Exception:  # noqa: BLE001
                 pass
             self._stream = None
+        if self._qt_audio_source is not None:
+            try:
+                self._qt_audio_source.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._qt_audio_source = None
+            self._qt_audio_io = None
         self._is_recording = False
         self._is_paused = False
         self._record_btn.setEnabled(True)
@@ -644,13 +786,12 @@ class SoundRecorderModule(BaseModuleScreen):
                 if tmp_wav.exists():
                     tmp_wav.unlink(missing_ok=True)
 
+            size_bytes = final_path.stat().st_size if final_path.exists() else 0
             self.db.execute(
-                "INSERT INTO recordings (title, file_path, duration_seconds, created_at) VALUES (?, ?, ?, ?)",
-                (final_path.name, str(final_path), duration, datetime.now(timezone.utc).isoformat()),
+                "INSERT INTO recordings (title, file_path, duration_seconds, format, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (final_path.name, str(final_path), duration, fmt, size_bytes, datetime.now(timezone.utc).isoformat()),
             )
-            return self.db.query_all(
-                "SELECT id, title, file_path, duration_seconds FROM recordings ORDER BY id DESC"
-            )
+            return self._query_all_recordings()
 
         def _done(rows: list[dict]) -> None:
             self._state_label.setText("Saved recording")
@@ -684,6 +825,27 @@ class SoundRecorderModule(BaseModuleScreen):
         )
         if path:
             self._conv_src_input.setText(path)
+            self._sync_default_convert_dest()
+
+    def _sync_default_convert_dest(self) -> None:
+        src_txt = self._conv_src_input.text().strip()
+        if not src_txt:
+            return
+        src_path = Path(src_txt)
+        fmt = self._conv_target_fmt.currentText() or "ogg"
+        self._conv_dst_input.setText(str(src_path.with_name(f"{src_path.stem}_converted.{fmt}")))
+
+    def _browse_convert_dest(self) -> None:
+        fmt = self._conv_target_fmt.currentText() or "ogg"
+        suggested = self._conv_dst_input.text().strip() or str(RECORDINGS_DIR / f"converted.{fmt}")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Converted Audio As",
+            suggested,
+            f"Audio File (*.{fmt});;All Files (*.*)",
+        )
+        if out_path:
+            self._conv_dst_input.setText(out_path)
 
     def run_audio_conversion(self) -> None:
         src_txt = self._conv_src_input.text().strip()
@@ -696,17 +858,30 @@ class SoundRecorderModule(BaseModuleScreen):
 
         fmt = self._conv_target_fmt.currentText()
         bitrate = self._conv_bitrate.currentText()
-        dst_path = src_path.with_name(f"{src_path.stem}_converted.{fmt}")
+        dst_txt = self._conv_dst_input.text().strip()
+        dst_path = Path(dst_txt) if dst_txt else src_path.with_name(f"{src_path.stem}_converted.{fmt}")
+        add_to_library = self._conv_add_lib_chk.isChecked()
         self._conv_run_btn.setEnabled(False)
         self._conv_status_lbl.setText(f"Converting to .{fmt}...")
 
-        def _convert() -> str:
+        def _convert() -> tuple[str, list[dict] | None]:
             out = convert_audio_file(src_path, dst_path, fmt, bitrate=bitrate)
-            return out.name
+            if add_to_library:
+                dur = _probe_audio_duration(out)
+                size_bytes = out.stat().st_size if out.exists() else 0
+                self.db.execute(
+                    "INSERT INTO recordings (title, file_path, duration_seconds, format, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (out.name, str(out), dur, fmt, size_bytes, datetime.now(timezone.utc).isoformat()),
+                )
+                return out.name, self._query_all_recordings()
+            return out.name, None
 
-        def _done(out_name: str) -> None:
+        def _done(res: tuple[str, list[dict] | None]) -> None:
+            out_name, rows = res
             self._conv_run_btn.setEnabled(True)
             self._conv_status_lbl.setText(f"Done: {out_name}")
+            if rows is not None:
+                self._populate_recordings(rows)
 
         def _err(msg: str) -> None:
             self._conv_run_btn.setEnabled(True)
@@ -715,28 +890,73 @@ class SoundRecorderModule(BaseModuleScreen):
         submit_task(_convert, on_success=_done, on_error=_err)
 
     # Recordings Library & Playback
-    def _load_recordings_async(self) -> None:
-        submit_task(
-            lambda: self.db.query_all(
-                "SELECT id, title, file_path, duration_seconds FROM recordings ORDER BY id DESC"
-            ),
-            on_success=self._populate_recordings,
+    def _query_all_recordings(self) -> list[dict]:
+        return self.db.query_all(
+            "SELECT id, title, file_path, duration_seconds, format, size_bytes, created_at FROM recordings ORDER BY id DESC"
         )
 
+    def _load_recordings_async(self) -> None:
+        submit_task(self._query_all_recordings, on_success=self._populate_recordings)
+
     def _populate_recordings(self, rows: list[dict]) -> None:
-        self._recordings_list.clear()
-        for row in rows:
-            dur = int(row["duration_seconds"])
-            item = QListWidgetItem(f"{row['title']}   ({_format_hms(dur)})")
-            item.setData(Qt.ItemDataRole.UserRole, row)
-            self._recordings_list.addItem(item)
+        self._all_recording_rows = list(rows)
+        self._filter_recordings_table()
+
+    def _filter_recordings_table(self) -> None:
+        query = self._lib_search_input.text().strip().lower()
+        filtered = [
+            r for r in self._all_recording_rows
+            if not query or query in str(r.get("title", "")).lower() or query in str(r.get("format", "")).lower()
+        ]
+        self._recordings_table.setRowCount(0)
+        for row_idx, row in enumerate(filtered):
+            self._recordings_table.insertRow(row_idx)
+            fpath = Path(str(row["file_path"]))
+            fmt = str(row.get("format") or fpath.suffix.lstrip(".") or "ogg").upper()
+            dur_str = _format_mmss(float(row.get("duration_seconds") or 0.0))
+            size_bytes = int(row.get("size_bytes") or (fpath.stat().st_size if fpath.exists() else 0))
+            date_str = str(row.get("created_at") or "")[:10] or "-"
+
+            name_item = QTableWidgetItem(str(row["title"]))
+            name_item.setData(Qt.ItemDataRole.UserRole, row)
+            fmt_item = QTableWidgetItem(fmt)
+            fmt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            dur_item = QTableWidgetItem(dur_str)
+            dur_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            size_item = QTableWidgetItem(_format_size(size_bytes))
+            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            date_item = QTableWidgetItem(date_str)
+            date_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            self._recordings_table.setItem(row_idx, 0, name_item)
+            self._recordings_table.setItem(row_idx, 1, fmt_item)
+            self._recordings_table.setItem(row_idx, 2, dur_item)
+            self._recordings_table.setItem(row_idx, 3, size_item)
+            self._recordings_table.setItem(row_idx, 4, date_item)
 
     def _selected_recording(self) -> dict | None:
-        item = self._recordings_list.currentItem()
+        row = self._recordings_table.currentRow()
+        if row < 0:
+            return None
+        item = self._recordings_table.item(row, 0)
         if item is None:
             return None
         data = item.data(Qt.ItemDataRole.UserRole)
         return data if isinstance(data, dict) else None
+
+    def toggle_library_playback(self) -> None:
+        if self._player is None:
+            return
+        if QMediaPlayer is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+            self._lib_play_btn.setText("Play")
+            self._state_label.setText("Playback paused")
+            return
+        if QMediaPlayer is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
+            self._player.play()
+            self._lib_play_btn.setText("Pause")
+            return
+        self.play_selected_recording()
 
     def play_selected_recording(self) -> None:
         data = self._selected_recording()
@@ -746,13 +966,17 @@ class SoundRecorderModule(BaseModuleScreen):
         if not fpath.exists():
             self._state_label.setText(f"File missing: {fpath.name}")
             return
+        self._playing_path = str(fpath)
         self._player.setSource(QUrl.fromLocalFile(str(fpath)))
         self._player.play()
+        self._lib_play_btn.setText("Pause")
         self._state_label.setText(f"Playing {fpath.name}")
 
     def stop_library_playback(self) -> None:
         if self._player is not None:
             self._player.stop()
+        self._playing_path = None
+        self._lib_play_btn.setText("Play")
         self._scrub_slider.setValue(0)
         self._scrub_time_lbl.setText("00:00 / 00:00")
 
@@ -770,6 +994,7 @@ class SoundRecorderModule(BaseModuleScreen):
 
     def _on_playback_state(self, state: object) -> None:
         if QMediaPlayer is not None and state == QMediaPlayer.PlaybackState.StoppedState:
+            self._lib_play_btn.setText("Play")
             self._scrub_slider.setValue(0)
 
     def _on_scrub_released(self) -> None:
@@ -801,9 +1026,7 @@ class SoundRecorderModule(BaseModuleScreen):
                 "UPDATE recordings SET title = ?, file_path = ? WHERE id = ?",
                 (clean_name, str(new_path), rec_id),
             )
-            return self.db.query_all(
-                "SELECT id, title, file_path, duration_seconds FROM recordings ORDER BY id DESC"
-            )
+            return self._query_all_recordings()
 
         submit_task(_rename, on_success=self._populate_recordings)
 
@@ -829,9 +1052,7 @@ class SoundRecorderModule(BaseModuleScreen):
             if fpath.exists():
                 fpath.unlink(missing_ok=True)
             self.db.execute("DELETE FROM recordings WHERE id = ?", (rec_id,))
-            return self.db.query_all(
-                "SELECT id, title, file_path, duration_seconds FROM recordings ORDER BY id DESC"
-            )
+            return self._query_all_recordings()
 
         submit_task(_delete, on_success=self._populate_recordings)
 

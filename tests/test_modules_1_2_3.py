@@ -21,14 +21,19 @@ from modules.calculator_module import (
     calculate_interest,
     convert_number_base,
     convert_unit,
+    decimal_to_dms,
+    dms_to_decimal,
     safe_eval_expression,
 )
 from modules.radio_module import (
     MAX_RECONNECT_ATTEMPTS,
     RADIO_BROWSER_MIRRORS,
+    FavoriteStarDelegate,
     OnlineRadioModule,
+    PlayButtonDelegate,
     RadioBrowserClient,
     RadioStation,
+    validate_stream_url,
 )
 from modules.recorder_module import (
     SoundRecorderModule,
@@ -237,6 +242,136 @@ def test_sound_recorder_naming_filter_and_ffmpeg_conversion(qapp, tmp_path: Path
         assert not rec._advance_panel.isHidden()
         rec.set_recorder_mode("Basic")
         assert rec._advance_panel.isHidden()
+    finally:
+        rec.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_radio_delegates_and_custom_stream_form(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    _ = qapp
+    assert validate_stream_url("http://stream.example.org:8000/live") == "http://stream.example.org:8000/live"
+    assert validate_stream_url("https://stream.example.org/radio.mp3") == "https://stream.example.org/radio.mp3"
+    for bad in ("ftp://example.org/stream", "not-a-url", ""):
+        try:
+            validate_stream_url(bad)
+            raise AssertionError(f"Expected ValueError for {bad}")
+        except ValueError:
+            pass
+
+    db = DatabaseManager(tmp_path / "radio_custom.db")
+    fake_client = RadioBrowserClient(
+        opener=lambda *_a, **_kw: _DummyResponse([]),
+        dns_resolver=lambda host, *_a, **_kw: [(0, 0, 0, "", (host, 443))],
+    )
+    radio = OnlineRadioModule(db, api_client=fake_client, enable_multimedia=False, auto_fetch=False)
+    try:
+        assert isinstance(radio._table.itemDelegateForColumn(3), PlayButtonDelegate)
+        assert isinstance(radio._table.itemDelegateForColumn(4), FavoriteStarDelegate)
+
+        st = radio.add_custom_stream("Custom Lo-Fi", "https://example.org/lofi.mp3", country="India", genre="Lo-Fi")
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+
+        assert st.station_uuid in radio._favorite_uuids
+        rows = db.query_all("SELECT name, country, genre, stream_url FROM radio_stations")
+        assert any(r["name"] == "Custom Lo-Fi" and r["country"] == "India" for r in rows)
+    finally:
+        radio.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_calculator_2nd_dms_combinatorics_and_converter_swap_copy(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    _ = qapp
+    assert abs(safe_eval_expression("nPr(5, 2)", "DEG") - 20.0) < 1e-9
+    assert abs(safe_eval_expression("nCr(5, 2)", "DEG") - 10.0) < 1e-9
+    assert abs(safe_eval_expression("asinh(0) + acosh(1) + atanh(0)", "RAD") - 0.0) < 1e-9
+
+    dms = decimal_to_dms(45.5125)
+    assert "45° 30′ 45″" == dms
+    assert abs(dms_to_decimal(dms) - 45.5125) < 1e-9
+
+    db = DatabaseManager(tmp_path / "calc_upg.db")
+    calc = CalculatorModule(db)
+    try:
+        calc.create_action_controls()
+        calc.toggle_second_mode(True)
+        assert calc._shiftable_keys["sin"][0].text() == "asin"
+        assert calc._shiftable_keys["log"][0].text() == "10^x"
+        assert calc._shiftable_keys["sq"][0].text() == "√x"
+        calc.toggle_second_mode(False)
+        assert calc._shiftable_keys["sin"][0].text() == "sin"
+
+        calc._expr_input.setText("45.5125")
+        calc.toggle_dms()
+        assert "45° 30′ 45″" == calc._result_label.text()
+        calc.toggle_dms()
+        assert abs(float(calc._result_label.text()) - 45.5125) < 1e-6
+
+        calc.set_calculator_mode("Converter")
+        before_from = calc._unit_from.currentText()
+        before_to = calc._unit_to.currentText()
+        calc.swap_units()
+        assert calc._unit_from.currentText() == before_to
+        assert calc._unit_to.currentText() == before_from
+
+        calc.copy_converted_result()
+        assert calc._unit_copy_btn.text() == "Copied!"
+    finally:
+        calc.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_sound_recorder_qaudiosource_fallback_converter_save_as_and_table_filter(
+    qapp, tmp_path: Path, monkeypatch  # noqa: ANN001
+) -> None:
+    _ = qapp
+    db = DatabaseManager(tmp_path / "rec_upg.db")
+    rec = SoundRecorderModule(db, enable_multimedia=False)
+    try:
+        # Force sounddevice failure -> verifies QAudioSource fallback path runs cleanly without crashing
+        def _boom(*_a, **_kw):
+            raise RuntimeError("PortAudio unavailable")
+
+        monkeypatch.setattr("modules.recorder_module.sd.InputStream", _boom)
+        rec.start_recording()
+        assert rec._is_recording is True
+        rec.discard_recording()
+        assert rec._is_recording is False
+
+        # Audio Format Converter Save As + Add to Recordings Library + Search filter
+        src_wav = tmp_path / "clip.wav"
+        t = np.linspace(0, 0.25, int(48000 * 0.25), endpoint=False)
+        tone = (0.3 * np.sin(2 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+        with wave.open(str(src_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(tone.tobytes())
+
+        custom_dst = tmp_path / "custom_out.ogg"
+        rec.set_recorder_mode("Advance")
+        rec._conv_src_input.setText(str(src_wav))
+        rec._conv_dst_input.setText(str(custom_dst))
+        rec._conv_target_fmt.setCurrentText("ogg")
+        rec._conv_add_lib_chk.setChecked(True)
+        rec.run_audio_conversion()
+        QThreadPool.globalInstance().waitForDone(6000)
+        qapp.processEvents()
+
+        assert custom_dst.exists()
+        assert rec._recordings_table.rowCount() >= 1
+        assert rec._recordings_table.columnCount() == 5
+        assert rec._recordings_table.item(0, 0).text() == "custom_out.ogg"
+        assert rec._recordings_table.item(0, 1).text() == "OGG"
+
+        # Filter search bar narrows table rows
+        rec._lib_search_input.setText("nonexistent_xyz")
+        assert rec._recordings_table.rowCount() == 0
+        rec._lib_search_input.setText("custom_out")
+        assert rec._recordings_table.rowCount() == 1
     finally:
         rec.shutdown()
         QThreadPool.globalInstance().waitForDone(2000)

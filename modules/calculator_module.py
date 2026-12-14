@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ast
 import math
+import re
 from datetime import datetime, timezone
 from fractions import Fraction
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -38,6 +39,40 @@ from modules.base import BaseModuleScreen
 HISTORY_LIMIT = 100
 
 
+_DMS_RE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*°\s*(\d+(?:\.\d+)?)\s*[′']\s*(\d+(?:\.\d+)?)\s*[″\"]?\s*$"
+)
+
+
+def decimal_to_dms(deg: float) -> str:
+    """Convert decimal degrees (e.g. 45.5125) to degrees-minutes-seconds (45° 30′ 45″)."""
+    sign = "-" if deg < 0 else ""
+    mag = abs(deg)
+    d = int(mag)
+    rem_min = (mag - d) * 60.0
+    m = int(rem_min)
+    s = (rem_min - m) * 60.0
+    if round(s, 4) >= 60.0:
+        s = 0.0
+        m += 1
+    if m >= 60:
+        m -= 60
+        d += 1
+    return f"{sign}{d}° {m}′ {s:.4g}″"
+
+
+def dms_to_decimal(text: str) -> float:
+    """Parse a DMS string like '45° 30′ 45″' or '45° 30\' 45\"' into decimal degrees."""
+    m = _DMS_RE.match(text)
+    if not m:
+        raise ValueError("Invalid DMS format (expected D° M′ S″)")
+    d_val = float(m.group(1))
+    min_val = float(m.group(2))
+    sec_val = float(m.group(3))
+    sign = -1.0 if d_val < 0 else 1.0
+    return sign * (abs(d_val) + min_val / 60.0 + sec_val / 3600.0)
+
+
 def safe_eval_expression(expr: str, angle_mode: str = "DEG") -> float:
     """Evaluate a mathematical expression safely using an AST whitelist."""
     normalized = (
@@ -57,24 +92,29 @@ def safe_eval_expression(expr: str, angle_mode: str = "DEG") -> float:
     def _from_rad(x: float) -> float:
         return math.degrees(x) if angle_mode == "DEG" else x
 
-    allowed_funcs: dict[str, Callable[..., float]] = {
-        "sin": lambda x: math.sin(_to_rad(x)),
-        "cos": lambda x: math.cos(_to_rad(x)),
-        "tan": lambda x: math.tan(_to_rad(x)),
-        "asin": lambda x: _from_rad(math.asin(x)),
-        "acos": lambda x: _from_rad(math.acos(x)),
-        "atan": lambda x: _from_rad(math.atan(x)),
-        "sinh": math.sinh,
-        "cosh": math.cosh,
-        "tanh": math.tanh,
-        "sqrt": math.sqrt,
-        "cbrt": lambda x: math.copysign(abs(x) ** (1.0 / 3.0), x),
-        "log": math.log10,
-        "ln": math.log,
-        "exp": math.exp,
-        "pow10": lambda x: 10.0 ** x,
-        "abs": abs,
-        "fact": lambda x: float(math.factorial(int(x))),
+    allowed_funcs: dict[str, tuple[int, Callable[..., float]]] = {
+        "sin": (1, lambda x: math.sin(_to_rad(x))),
+        "cos": (1, lambda x: math.cos(_to_rad(x))),
+        "tan": (1, lambda x: math.tan(_to_rad(x))),
+        "asin": (1, lambda x: _from_rad(math.asin(x))),
+        "acos": (1, lambda x: _from_rad(math.acos(x))),
+        "atan": (1, lambda x: _from_rad(math.atan(x))),
+        "sinh": (1, math.sinh),
+        "cosh": (1, math.cosh),
+        "tanh": (1, math.tanh),
+        "asinh": (1, math.asinh),
+        "acosh": (1, math.acosh),
+        "atanh": (1, math.atanh),
+        "sqrt": (1, math.sqrt),
+        "cbrt": (1, lambda x: math.copysign(abs(x) ** (1.0 / 3.0), x)),
+        "log": (1, math.log10),
+        "ln": (1, math.log),
+        "exp": (1, math.exp),
+        "pow10": (1, lambda x: 10.0 ** x),
+        "abs": (1, abs),
+        "fact": (1, lambda x: float(math.factorial(int(x)))),
+        "nPr": (2, lambda n, r: float(math.perm(int(n), int(r)))),
+        "nCr": (2, lambda n, r: float(math.comb(int(n), int(r)))),
     }
     allowed_consts: dict[str, float] = {
         "pi": math.pi,
@@ -117,9 +157,13 @@ def safe_eval_expression(expr: str, angle_mode: str = "DEG") -> float:
             raise ValueError("Unsupported binary operator")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
-            if fname not in allowed_funcs or len(node.args) != 1 or node.keywords:
+            if fname not in allowed_funcs or node.keywords:
                 raise ValueError(f"Unsupported function: {fname}")
-            return float(allowed_funcs[fname](_eval(node.args[0])))
+            arity, fn = allowed_funcs[fname]
+            if len(node.args) != arity:
+                raise ValueError(f"{fname} expects {arity} argument(s)")
+            eval_args = [_eval(arg) for arg in node.args]
+            return float(fn(*eval_args))
         raise ValueError("Invalid expression")
 
     return _eval(tree)
@@ -382,6 +426,18 @@ class CalculatorModule(BaseModuleScreen):
         self._angle_btn.setFixedWidth(64)
         self._angle_btn.clicked.connect(self._toggle_angle_mode)
 
+        self._second_btn = QPushButton("2nd")
+        self._second_btn.setObjectName("CalcSecondBtn")
+        self._second_btn.setCheckable(True)
+        self._second_btn.setFixedWidth(54)
+        self._second_btn.toggled.connect(self.toggle_second_mode)
+
+        self._dms_btn = QPushButton("DMS")
+        self._dms_btn.setObjectName("CalcDmsBtn")
+        self._dms_btn.setToolTip("Convert between Decimal Degrees and ° ′ ″ (DMS)")
+        self._dms_btn.setFixedWidth(58)
+        self._dms_btn.clicked.connect(self.toggle_dms)
+
         self._frac_btn = QPushButton("F↔D")
         self._frac_btn.setObjectName("CalcFracBtn")
         self._frac_btn.setCheckable(True)
@@ -396,6 +452,8 @@ class CalculatorModule(BaseModuleScreen):
         self._copy_btn.clicked.connect(self.copy_result)
 
         meta_row.addWidget(self._angle_btn)
+        meta_row.addWidget(self._second_btn)
+        meta_row.addWidget(self._dms_btn)
         meta_row.addWidget(self._frac_btn)
         meta_row.addSpacing(8)
         meta_row.addWidget(self._mem_label)
@@ -442,17 +500,51 @@ class CalculatorModule(BaseModuleScreen):
         sci_grid = QGridLayout(self._sci_panel)
         sci_grid.setContentsMargins(0, 0, 0, 0)
         sci_grid.setSpacing(7)
-        sci_buttons: list[list[tuple[str, str]]] = [
-            [("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("asin", "asin("), ("acos", "acos("), ("atan", "atan(")],
-            [("sinh", "sinh("), ("cosh", "cosh("), ("tanh", "tanh("), ("log", "log("), ("ln", "ln("), ("10^x", "pow10(")],
-            [("e^x", "exp("), ("x^y", "^"), ("√", "sqrt("), ("∛", "cbrt("), ("n!", "fact("), ("a/b", "/")],
-            [("(", "("), (")", ")"), ("π", "pi"), ("e", "e"), ("|x|", "abs("), ("mod", "%")],
+        self._second_mode = False
+        self._shiftable_keys: dict[str, tuple[QPushButton, tuple[str, str], tuple[str, str]]] = {}
+
+        # (key_id, (primary_label, primary_action), (second_label, second_action))
+        sci_specs: list[list[tuple[str, tuple[str, str], tuple[str, str] | None]]] = [
+            [
+                ("sin", ("sin", "sin("), ("asin", "asin(")),
+                ("cos", ("cos", "cos("), ("acos", "acos(")),
+                ("tan", ("tan", "tan("), ("atan", "atan(")),
+                ("sinh", ("sinh", "sinh("), ("asinh", "asinh(")),
+                ("cosh", ("cosh", "cosh("), ("acosh", "acosh(")),
+                ("tanh", ("tanh", "tanh("), ("atanh", "atanh(")),
+            ],
+            [
+                ("log", ("log", "log("), ("10^x", "pow10(")),
+                ("ln", ("ln", "ln("), ("e^x", "exp(")),
+                ("sq", ("x²", "^2"), ("√x", "sqrt(")),
+                ("x^y", ("x^y", "^"), None),
+                ("∛", ("∛", "cbrt("), None),
+                ("n!", ("n!", "fact("), None),
+            ],
+            [
+                ("nPr", ("nPr", "nPr("), None),
+                ("nCr", ("nCr", "nCr("), None),
+                (",", (",", ","), None),
+                ("(", ("(", "("), None),
+                (")", (")", ")"), None),
+                ("π", ("π", "pi"), None),
+            ],
+            [
+                ("e", ("e", "e"), None),
+                ("a/b", ("a/b", "/"), None),
+                ("|x|", ("|x|", "abs("), None),
+                ("mod", ("mod", "%"), None),
+                ("10^x", ("10^x", "pow10("), None),
+                ("e^x", ("e^x", "exp("), None),
+            ],
         ]
-        for r, row_items in enumerate(sci_buttons):
-            for c, (label, action) in enumerate(row_items):
-                btn = QPushButton(label)
+        for r, row_specs in enumerate(sci_specs):
+            for c, (key_id, primary, secondary) in enumerate(row_specs):
+                btn = QPushButton(primary[0])
                 btn.setMinimumHeight(36)
-                btn.clicked.connect(lambda _c=False, a=action: self._handle_button(a))
+                btn.clicked.connect(lambda _c=False, k=key_id, p=primary, s=secondary: self._on_sci_key_clicked(k, p, s))
+                if secondary is not None:
+                    self._shiftable_keys[key_id] = (btn, primary, secondary)
                 sci_grid.addWidget(btn, r, c)
         layout.addWidget(self._sci_panel)
 
@@ -523,6 +615,10 @@ class CalculatorModule(BaseModuleScreen):
         self._unit_from = QComboBox()
         self._unit_from.currentTextChanged.connect(self._recompute_unit_conversion)
 
+        self._swap_units_btn = QPushButton("⇄ Swap Units")
+        self._swap_units_btn.setObjectName("ConverterSwapBtn")
+        self._swap_units_btn.clicked.connect(self.swap_units)
+
         self._unit_to = QComboBox()
         self._unit_to.currentTextChanged.connect(self._recompute_unit_conversion)
 
@@ -531,10 +627,19 @@ class CalculatorModule(BaseModuleScreen):
         self._unit_result_lbl.setStyleSheet("font-size: 24px; font-weight: 700;")
         self._unit_result_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
+        self._unit_copy_btn = QPushButton("Copy Result")
+        self._unit_copy_btn.setObjectName("ConverterCopyBtn")
+        self._unit_copy_btn.clicked.connect(self.copy_converted_result)
+
+        out_row = QHBoxLayout()
+        out_row.addWidget(self._unit_result_lbl, 1)
+        out_row.addWidget(self._unit_copy_btn)
+
         unit_form.addRow("Input Value:", self._unit_input)
         unit_form.addRow("From Unit:", self._unit_from)
+        unit_form.addRow("", self._swap_units_btn)
         unit_form.addRow("To Unit:", self._unit_to)
-        unit_form.addRow("Converted Output:", self._unit_result_lbl)
+        unit_form.addRow("Converted Output:", out_row)
         self._conv_stack.addWidget(unit_pane)
 
         # Pane 1: Number Bases (Binary, Octal, Decimal, Hexadecimal)
@@ -696,7 +801,72 @@ class CalculatorModule(BaseModuleScreen):
             is_sci = mode == "Scientific"
             self._sci_panel.setVisible(is_sci)
             self._angle_btn.setVisible(is_sci)
+            self._second_btn.setVisible(is_sci)
+            self._dms_btn.setVisible(is_sci)
             self._frac_btn.setVisible(is_sci)
+
+    def toggle_second_mode(self, checked: bool) -> None:
+        self._second_mode = checked
+        self._second_btn.blockSignals(True)
+        self._second_btn.setChecked(checked)
+        self._second_btn.blockSignals(False)
+        for btn, primary, secondary in self._shiftable_keys.values():
+            btn.setText(secondary[0] if checked else primary[0])
+
+    def _on_sci_key_clicked(
+        self,
+        _key_id: str,
+        primary: tuple[str, str],
+        secondary: tuple[str, str] | None,
+    ) -> None:
+        action = secondary[1] if (self._second_mode and secondary is not None) else primary[1]
+        self._handle_button(action)
+
+    def toggle_dms(self) -> None:
+        """Convert current expression/result between decimal degrees and D° M′ S″."""
+        raw = self._expr_input.text().strip()
+        if "°" in raw:
+            try:
+                dec = dms_to_decimal(raw)
+                self._last_numeric_result = dec
+                self._expr_input.setText(f"{dec:.10g}")
+                self._result_label.setText(f"{dec:.10g}")
+                return
+            except ValueError as exc:
+                self._result_label.setText(f"Error: {exc}")
+                return
+
+        val = self._last_numeric_result
+        if raw:
+            try:
+                val = safe_eval_expression(raw, self._angle_mode)
+            except Exception:  # noqa: BLE001
+                pass
+        if val is None:
+            val = 0.0
+        dms_str = decimal_to_dms(val)
+        self._expr_input.setText(dms_str)
+        self._result_label.setText(dms_str)
+
+    def swap_units(self) -> None:
+        from_idx = self._unit_from.currentIndex()
+        to_idx = self._unit_to.currentIndex()
+        if from_idx < 0 or to_idx < 0:
+            return
+        self._unit_from.blockSignals(True)
+        self._unit_to.blockSignals(True)
+        self._unit_from.setCurrentIndex(to_idx)
+        self._unit_to.setCurrentIndex(from_idx)
+        self._unit_from.blockSignals(False)
+        self._unit_to.blockSignals(False)
+        self._recompute_unit_conversion()
+
+    def copy_converted_result(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._unit_result_lbl.text())
+        self._unit_copy_btn.setText("Copied!")
+        QTimer.singleShot(1500, lambda: self._unit_copy_btn.setText("Copy Result"))
 
     @property
     def current_mode(self) -> str:

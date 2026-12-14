@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import ssl
@@ -17,11 +18,13 @@ from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QObject,
+    QRectF,
     Qt,
     QTimer,
     QUrl,
     Signal,
 )
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -33,6 +36,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSlider,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -40,6 +45,7 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
+from core.theme_manager import ThemePalette
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -253,6 +259,82 @@ class RadioBrowserClient:
         return stations
 
 
+def validate_stream_url(url: str) -> str:
+    """Validate that a user-supplied radio stream URL uses http:// or https:// with a host."""
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Stream URL must start with http:// or https:// and include a valid host")
+    return cleaned
+
+
+class PlayButtonDelegate(QStyledItemDelegate):
+    """Paints a crisp rounded Play/Playing pill button inside column 3."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._accent = QColor("#5C3A21")
+        self._accent_text = QColor("#FFFDF9")
+        self._btn_bg = QColor("#F9F3EA")
+        self._btn_text = QColor("#2B1B10")
+        self._border = QColor("#D8C5AE")
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        self._accent = QColor(pal.accent)
+        self._accent_text = QColor(pal.accent_text)
+        self._btn_bg = QColor(pal.button_bg)
+        self._btn_text = QColor(pal.text_primary)
+        self._border = QColor(pal.border)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        is_playing = bool(index.data(Qt.ItemDataRole.UserRole))
+        pill = QRectF(option.rect.adjusted(6, 5, -6, -5))
+
+        if is_playing:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._accent)
+            text_color = self._accent_text
+            label = "❚❚ Playing"
+        else:
+            painter.setPen(QPen(self._border, 1.0))
+            painter.setBrush(self._btn_bg)
+            text_color = self._btn_text
+            label = "▶ Play"
+
+        painter.drawRoundedRect(pill, 10, 10)
+        painter.setPen(text_color)
+        f = QFont(option.font)
+        f.setPointSize(9)
+        f.setBold(True)
+        painter.setFont(f)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
+
+
+class FavoriteStarDelegate(QStyledItemDelegate):
+    """Paints a clickable gold/outline star icon inside column 4."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._muted = QColor("#7D5A40")
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        self._muted = QColor(pal.text_muted)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        is_fav = bool(index.data(Qt.ItemDataRole.UserRole))
+        painter.setPen(QColor("#F59F00") if is_fav else self._muted)
+        f = QFont(option.font)
+        f.setPointSize(14)
+        painter.setFont(f)
+        painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, "★" if is_fav else "☆")
+        painter.restore()
+
+
 class StationTableModel(QAbstractTableModel):
     """High-speed virtualized table model for Radio Browser station results."""
 
@@ -319,6 +401,12 @@ class StationTableModel(QAbstractTableModel):
                 return "Playing" if station.station_uuid == self._playing_uuid else "Play"
             if col == 4:
                 return "★" if station.station_uuid in self._favorites else "☆"
+
+        if role == Qt.ItemDataRole.UserRole:
+            if col == 3:
+                return station.station_uuid == self._playing_uuid
+            if col == 4:
+                return station.station_uuid in self._favorites
 
         if role == Qt.ItemDataRole.TextAlignmentRole and col in (2, 3, 4):
             return int(Qt.AlignmentFlag.AlignCenter)
@@ -478,12 +566,58 @@ class OnlineRadioModule(BaseModuleScreen):
         hdr_row = QHBoxLayout()
         self._pane_heading = QLabel("Top Global Stations")
         self._pane_heading.setObjectName("SecondaryLabel")
+        self._add_stream_toggle_btn = QPushButton("+ Add Stream")
+        self._add_stream_toggle_btn.setObjectName("RadioAddStreamToggle")
+        self._add_stream_toggle_btn.setCheckable(True)
+        self._add_stream_toggle_btn.clicked.connect(
+            lambda checked: self._custom_stream_drawer.setVisible(checked)
+        )
         self._count_lbl = QLabel("0 stations")
         self._count_lbl.setObjectName("MutedLabel")
         hdr_row.addWidget(self._pane_heading)
         hdr_row.addStretch(1)
+        hdr_row.addWidget(self._add_stream_toggle_btn)
         hdr_row.addWidget(self._count_lbl)
         main_layout.addLayout(hdr_row)
+
+        # Collapsible "+ Add Stream" custom station form
+        self._custom_stream_drawer = QFrame()
+        self._custom_stream_drawer.setObjectName("SegmentedSwitch")
+        self._custom_stream_drawer.setVisible(False)
+        cs_layout = QGridLayout(self._custom_stream_drawer)
+        cs_layout.setContentsMargins(10, 10, 10, 10)
+        cs_layout.setSpacing(8)
+
+        self._custom_name_input = QLineEdit()
+        self._custom_name_input.setObjectName("RadioCustomNameInput")
+        self._custom_name_input.setPlaceholderText("Station Name (e.g. My Lo-Fi Stream)")
+
+        self._custom_url_input = QLineEdit()
+        self._custom_url_input.setObjectName("RadioCustomUrlInput")
+        self._custom_url_input.setPlaceholderText("Stream URL (http:// or https://...)")
+
+        self._custom_country_input = QLineEdit("Custom")
+        self._custom_country_input.setObjectName("RadioCustomCountryInput")
+        self._custom_country_input.setPlaceholderText("Country")
+
+        self._custom_genre_input = QLineEdit("General")
+        self._custom_genre_input.setObjectName("RadioCustomGenreInput")
+        self._custom_genre_input.setPlaceholderText("Genre")
+
+        save_stream_btn = QPushButton("Save & Add")
+        save_stream_btn.setObjectName("AccentButton")
+        save_stream_btn.clicked.connect(self._on_add_custom_stream_clicked)
+
+        self._custom_err_lbl = QLabel("")
+        self._custom_err_lbl.setObjectName("MutedLabel")
+
+        cs_layout.addWidget(self._custom_name_input, 0, 0)
+        cs_layout.addWidget(self._custom_url_input, 0, 1, 1, 2)
+        cs_layout.addWidget(self._custom_country_input, 1, 0)
+        cs_layout.addWidget(self._custom_genre_input, 1, 1)
+        cs_layout.addWidget(save_stream_btn, 1, 2)
+        cs_layout.addWidget(self._custom_err_lbl, 2, 0, 1, 3)
+        main_layout.addWidget(self._custom_stream_drawer)
 
         self._model = StationTableModel(self)
         self._table = QTableView()
@@ -497,13 +631,18 @@ class OnlineRadioModule(BaseModuleScreen):
         self._table.setShowGrid(False)
         self._table.setAlternatingRowColors(False)
 
+        self._play_delegate = PlayButtonDelegate(self._table)
+        self._fav_delegate = FavoriteStarDelegate(self._table)
+        self._table.setItemDelegateForColumn(3, self._play_delegate)
+        self._table.setItemDelegateForColumn(4, self._fav_delegate)
+
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(3, 84)
+        self._table.setColumnWidth(3, 98)
         self._table.setColumnWidth(4, 54)
 
         self._table.clicked.connect(self._on_table_clicked)
@@ -625,7 +764,7 @@ class OnlineRadioModule(BaseModuleScreen):
         )
 
     def _on_favorites_loaded(self, rows: list[dict]) -> None:
-        self._favorite_uuids = {str(r["station_uuid"]) for r in rows}
+        self._favorite_uuids.update(str(r["station_uuid"]) for r in rows)
         self._model.set_favorites(self._favorite_uuids)
         if self._active_tab == "Favorites":
             self._apply_favorite_rows(rows)
@@ -667,8 +806,10 @@ class OnlineRadioModule(BaseModuleScreen):
         self._mirror_status_lbl.setText("API: Fetching stations...")
 
         def _fetch() -> tuple[str | None, list[RadioStation]]:
+            custom_rows = self._query_custom_stations(query, country, genre)
             stations = self.api_client.search_stations(query=query, country=country, genre=genre)
-            return self.api_client.last_mirror_used, stations
+            merged = custom_rows + [s for s in stations if s.station_uuid not in {c.station_uuid for c in custom_rows}]
+            return self.api_client.last_mirror_used, merged
 
         def _done(res: tuple[str | None, list[RadioStation]]) -> None:
             mirror, stations = res
@@ -677,17 +818,118 @@ class OnlineRadioModule(BaseModuleScreen):
             self._mirror_status_lbl.setText(f"API: {mirror or 'Connected'}")
 
         def _err(_msg: str) -> None:
-            # Offline / unreachable fallback
-            filtered = FALLBACK_STATIONS
+            # Offline / unreachable fallback (includes saved custom streams!)
+            custom_rows = self._query_custom_stations(query, country, genre)
+            filtered = list(FALLBACK_STATIONS)
             if query:
                 filtered = [s for s in filtered if query.lower() in s.name.lower()]
             if genre and genre != "All":
                 filtered = [s for s in filtered if genre.lower() in s.genre.lower()]
-            self._model.set_stations(filtered)
-            self._count_lbl.setText(f"{len(filtered)} fallback stations")
+            merged = custom_rows + filtered
+            self._model.set_stations(merged)
+            self._count_lbl.setText(f"{len(merged)} fallback stations")
             self._mirror_status_lbl.setText("API: Offline (using local presets)")
 
         submit_task(_fetch, on_success=_done, on_error=_err)
+
+    def _query_custom_stations(self, query: str, country: str, genre: str) -> list[RadioStation]:
+        rows = self.db.query_all(
+            "SELECT station_uuid, name, country, genre, codec, bitrate, stream_url FROM radio_stations ORDER BY id DESC"
+        )
+        out: list[RadioStation] = []
+        for r in rows:
+            name = str(r["name"])
+            c_name = str(r.get("country") or "Custom")
+            g_name = str(r.get("genre") or "General")
+            if query and query.lower() not in name.lower():
+                continue
+            if country and country != "All Countries" and country.lower() != c_name.lower():
+                continue
+            if genre and genre != "All" and genre.lower() not in g_name.lower():
+                continue
+            out.append(
+                RadioStation(
+                    station_uuid=str(r.get("station_uuid") or f"custom-{r['stream_url']}"),
+                    name=name,
+                    country=c_name,
+                    genre=g_name,
+                    codec=str(r.get("codec") or "STREAM"),
+                    bitrate=int(r.get("bitrate") or 0),
+                    stream_url=str(r["stream_url"]),
+                )
+            )
+        return out
+
+    def _on_add_custom_stream_clicked(self) -> None:
+        name = self._custom_name_input.text().strip()
+        url = self._custom_url_input.text().strip()
+        country = self._custom_country_input.text().strip() or "Custom"
+        genre = self._custom_genre_input.text().strip() or "General"
+        try:
+            self.add_custom_stream(name=name, stream_url=url, country=country, genre=genre)
+        except ValueError as exc:
+            self._custom_err_lbl.setText(str(exc))
+            return
+        self._custom_name_input.clear()
+        self._custom_url_input.clear()
+        self._custom_err_lbl.setText(f"Added: {name}")
+
+    def add_custom_stream(
+        self,
+        name: str,
+        stream_url: str,
+        country: str = "Custom",
+        genre: str = "General",
+    ) -> RadioStation:
+        if not name.strip():
+            raise ValueError("Station Name is required")
+        valid_url = validate_stream_url(stream_url)
+        clean_name = name.strip()
+        clean_country = country.strip() or "Custom"
+        clean_genre = genre.strip() or "General"
+        digest = hashlib.sha256(f"{clean_name}|{valid_url}".encode("utf-8")).hexdigest()[:12]
+        station_uuid = f"custom-{digest}"
+        station = RadioStation(
+            station_uuid=station_uuid,
+            name=clean_name,
+            country=clean_country,
+            genre=clean_genre,
+            codec="STREAM",
+            bitrate=0,
+            stream_url=valid_url,
+        )
+        self._favorite_uuids.add(station_uuid)
+        self._model.set_favorites(self._favorite_uuids)
+        now = datetime.now(timezone.utc).isoformat()
+
+        def _persist() -> None:
+            self.db.execute(
+                """
+                INSERT INTO radio_stations (station_uuid, name, country, genre, codec, bitrate, stream_url, is_favorite, created_at)
+                VALUES (?, ?, ?, ?, 'STREAM', 0, ?, 1, ?)
+                """,
+                (station_uuid, clean_name, clean_country, clean_genre, valid_url, now),
+            )
+            self.db.execute(
+                """
+                INSERT INTO radio_favorites (station_uuid, name, country, genre, codec, bitrate, stream_url, created_at)
+                VALUES (?, ?, ?, ?, 'STREAM', 0, ?, ?)
+                ON CONFLICT(station_uuid) DO UPDATE SET
+                    name = excluded.name,
+                    country = excluded.country,
+                    genre = excluded.genre,
+                    stream_url = excluded.stream_url
+                """,
+                (station_uuid, clean_name, clean_country, clean_genre, valid_url, now),
+            )
+
+        submit_task(_persist, on_success=lambda _r: self.refresh_stations())
+        return station
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._play_delegate.set_theme_colors(palette)
+        self._fav_delegate.set_theme_colors(palette)
+        self._table.viewport().update()
 
     def _on_table_clicked(self, index: QModelIndex) -> None:
         station = self._model.station_at(index.row())
