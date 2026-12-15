@@ -15,6 +15,8 @@ import numpy as np
 import pymupdf
 from PIL import Image
 from PySide6.QtCore import QThreadPool
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QSizePolicy
 
 from assets.generate_icons import ICON_SIZES, ICON_SPECS
 from core.app_shell import SmartDeskWindow
@@ -362,3 +364,147 @@ def test_qa_security_sql_injection_path_traversal_tls_and_secrets(tmp_path: Path
         content = src.read_text(encoding="utf-8", errors="ignore")
         for pat in secret_patterns:
             assert pat.search(content) is None, f"Potential hardcoded secret in {src}"
+
+
+def _relative_luminance(hex_col: str) -> float:
+    h = hex_col.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+    lin = lambda c: c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1, l2 = _relative_luminance(fg_hex), _relative_luminance(bg_hex)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+
+def test_qa_theme_speed_contrast_and_all_6_module_fixes(qapp, tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    from modules.ebook_module import HIGHLIGHT_COLORS, INK_COLORS
+    from modules.notes_module import _ChecklistRowWidget
+    from modules.radio_module import EQ_PRESETS
+    from modules.recorder_module import SoundRecorderModule, format_storage_rate_label
+
+    monkeypatch.setattr("modules.recorder_module.RECORDINGS_DIR", tmp_path / "qa_recs")
+
+    db = DatabaseManager(tmp_path / "qa_all_fixes.db")
+    win = SmartDeskWindow(db=db, enable_multimedia=False, auto_fetch=False)
+    try:
+        win.show()
+        qapp.processEvents()
+
+        # 1. All 10 themes x Day/Night: < 100ms switch + WCAG contrast + recolored icons
+        for tname in THEME_NAMES:
+            win.theme_manager.set_theme(tname)
+            for mode in ("Day", "Night"):
+                t0 = time.perf_counter()
+                win.theme_manager.set_mode(mode)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                assert dt_ms < 100.0, f"{tname} ({mode}) switch took {dt_ms:.1f} ms"
+                pal = win.theme_manager.palette
+                assert _contrast_ratio(pal.text_primary, pal.button_bg) >= 4.5
+                assert _contrast_ratio(pal.accent_text, pal.accent) >= 4.5
+                assert _contrast_ratio(pal.danger, pal.button_bg) >= 4.5
+                about_pm = win.parent_about_btn.icon().pixmap(16, 16)
+                assert not about_pm.isNull()
+                about_img = about_pm.toImage()
+                target_hex = QColor(pal.text_primary).name().lower()
+                assert any(
+                    about_img.pixelColor(x, y).alpha() > 200 and about_img.pixelColor(x, y).name().lower() == target_hex
+                    for x in range(16)
+                    for y in range(16)
+                )
+
+        # 2. Online Radio: Equalizer button left of [Day | Night | Auto] & all 10 presets apply cleanly
+        win.open_module("radio")
+        rc = win._child_containers["radio"]
+        bar_l = rc.top_bar.layout()
+        bar_widgets = [bar_l.itemAt(i).widget() for i in range(bar_l.count()) if bar_l.itemAt(i).widget() is not None]
+        eq_idx = next(i for i, w in enumerate(bar_widgets) if w.objectName() == "RadioEqualizerButton")
+        mode_idx = next(i for i, w in enumerate(bar_widgets) if w is rc.mode_toggle)
+        assert eq_idx == mode_idx - 1
+        radio = win.modules["radio"]
+        radio.open_equalizer_dialog()
+        assert radio._eq_dialog is not None
+        for pname, expected_bands in EQ_PRESETS.items():
+            radio._eq_dialog.preset_combo.setCurrentText(pname)
+            assert radio._eq_preset == pname
+            assert radio._eq_bands == expected_bands
+
+        # 3. Sound Recorder: timer reset to 00:00:00, MB/min estimates, and multimedia init
+        win.open_module("recorder")
+        rec = win.modules["recorder"]
+        for fmt in ("ogg", "m4a", "mp3", "wav"):
+            assert "MB/min" in format_storage_rate_label(fmt, "128k")
+        rec.set_recorder_mode("Advance")
+        assert all("MB/min" in rec._format_combo.itemText(i) for i in range(rec._format_combo.count()))
+        rec._is_recording = True
+        rec._elapsed_seconds = 7
+        rec._timer_label.setText("00:00:07")
+        rec.stop_recording()
+        QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert rec._timer_label.text() == "00:00:00"
+        rec_mm = SoundRecorderModule(db, enable_multimedia=True)
+        try:
+            assert rec_mm._audio_output is not None or not hasattr(rec_mm, "_player")
+        finally:
+            rec_mm.shutdown()
+
+        # 4. Ebook Reader: separated swatches, crisp font size, and all 5 display modes
+        win.open_module("ebook")
+        ec = win._child_containers["ebook"]
+        ebook = win.modules["ebook"]
+        assert HIGHLIGHT_COLORS != INK_COLORS
+        assert len(ebook._hl_swatch_buttons) == 5 and len(ebook._ink_swatch_buttons) == 5
+        ebook.set_font_size(20)
+        assert ebook._font_size == 20
+        for gmode in ("Day", "Night", "Auto"):
+            win.theme_manager.set_mode(gmode)
+            assert ec.mode_toggle.current_mode() == gmode
+        ebook.set_reading_mode("B&W")
+        assert ebook.reading_mode == "B&W"
+        ebook.set_reading_mode("Sepia")
+        assert ebook.reading_mode == "Sepia"
+
+        # 5. Weather App: 6 metric cards below 7-day forecast, Last updated & My Location
+        win.open_module("weather")
+        weather = win.modules["weather"]
+        assert weather._last_updated_lbl.text().startswith("Last updated:")
+        assert weather._my_loc_btn.text() == "My Location"
+        assert [c.title_lbl.text() for c in weather._metric_cards] == [
+            "Wind",
+            "Humidity",
+            "UV Index",
+            "Pressure",
+            "Visibility",
+            "Sun Path",
+        ]
+        # Verify 7-day forecast sits above the 6-card detail grid inside the scrollable weather layout
+        scroll_area = weather._card_wind.parentWidget()
+        body_v = scroll_area.layout()
+        daily_idx = next(
+            i for i in range(body_v.count())
+            if body_v.itemAt(i).widget() is not None and body_v.itemAt(i).widget().findChildren(type(weather._card_wind)) == []
+            and any(lbl.text() == "7-Day Forecast" for lbl in body_v.itemAt(i).widget().findChildren(type(weather._last_updated_lbl)))
+        )
+        grid_idx = body_v.count() - 1
+        assert daily_idx < grid_idx
+
+        # 6. Notes & Checklists: visible Edit & Delete buttons + expanding full-width inline editor
+        win.open_module("notes")
+        notes = win.modules["notes"]
+        QThreadPool.globalInstance().waitForDone(2000)
+        qapp.processEvents()
+        notes._type_combo.setCurrentText("Checklist")
+        notes._chk_input.setText("Verify checklist QA")
+        notes.add_checklist_item()
+        row_w = notes._checklist_widget.itemWidget(notes._checklist_widget.item(notes._checklist_widget.count() - 1))
+        assert isinstance(row_w, _ChecklistRowWidget)
+        assert row_w.edit_btn.text() == "Edit" and row_w.edit_btn.minimumWidth() >= 64
+        assert row_w.del_btn.text() == "Delete" and row_w.del_btn.minimumWidth() >= 64
+        row_w.begin_inline_edit()
+        assert row_w.stack.currentIndex() == 1
+        assert row_w.inline_edit.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+        assert row_w.save_edit_btn.text() == "Save" and row_w.cancel_edit_btn.text() == "Cancel"
+    finally:
+        win.perform_master_shutdown()
