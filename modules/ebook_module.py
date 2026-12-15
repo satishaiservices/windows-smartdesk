@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 from core.database import DatabaseManager
 from core.paths import get_dictionary_db_path
 from core.security import create_secure_ssl_context, enforce_https_url, sanitize_file_path
-from core.theme_manager import ThemePalette
+from core.theme_manager import ThemePalette, attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -663,14 +663,17 @@ class EbookReaderModule(BaseModuleScreen):
 
         export_btn = QPushButton("Export Annotated Copy")
         export_btn.setObjectName("AccentButton")
+        attach_themed_icon(export_btn, "export", role="accent_text")
         export_btn.clicked.connect(self.prompt_export_annotated_pdf)
 
         zoom_out = QPushButton("-")
-        zoom_out.setFixedWidth(32)
+        zoom_out.setObjectName("CompactButton")
+        zoom_out.setFixedWidth(34)
         zoom_out.clicked.connect(lambda _c=False: self.adjust_zoom(-0.15))
 
         zoom_in = QPushButton("+")
-        zoom_in.setFixedWidth(32)
+        zoom_in.setObjectName("CompactButton")
+        zoom_in.setFixedWidth(34)
         zoom_in.clicked.connect(lambda _c=False: self.adjust_zoom(0.15))
 
         return [open_btn, export_btn, zoom_out, zoom_in]
@@ -745,8 +748,10 @@ class EbookReaderModule(BaseModuleScreen):
         tb.addWidget(self._thickness_spin)
 
         undo_hl_btn = QPushButton("Undo Highlight")
+        attach_themed_icon(undo_hl_btn, "undo")
         undo_hl_btn.clicked.connect(self.undo_last_highlight)
         undo_ann_btn = QPushButton("Undo Annotation")
+        attach_themed_icon(undo_ann_btn, "undo")
         undo_ann_btn.clicked.connect(self.undo_last_annotation)
         tb.addWidget(undo_hl_btn)
         tb.addWidget(undo_ann_btn)
@@ -1109,9 +1114,12 @@ class EbookReaderModule(BaseModuleScreen):
 
         btn_row = QHBoxLayout()
         del_btn = QPushButton("Delete Comment")
+        del_btn.setProperty("danger", True)
+        attach_themed_icon(del_btn, "delete", role="danger")
         cancel_btn = QPushButton("Cancel")
         save_btn = QPushButton("Save")
         save_btn.setObjectName("AccentButton")
+        attach_themed_icon(save_btn, "save", role="accent_text")
         btn_row.addWidget(del_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(cancel_btn)

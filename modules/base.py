@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QWidget
 
 from core.database import DatabaseManager
 from core.paths import get_icons_dir
-from core.theme_manager import ThemePalette
+from core.theme_manager import ThemePalette, recolor_widget_icons
 
 
 ICONS_DIR = get_icons_dir()
@@ -46,8 +46,8 @@ class BaseModuleScreen(QWidget):
         return ""
 
     def apply_theme(self, palette: ThemePalette) -> None:
-        """Apply custom inline palette updates if needed beyond global QSS."""
-        _ = palette
+        """Apply custom inline palette updates and dynamically recolor toolbar button icons."""
+        recolor_widget_icons(self, palette)
 
     def on_activated(self) -> None:
         """Hook invoked whenever the user opens this child screen."""

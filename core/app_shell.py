@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QThreadPool, Qt
 from PySide6.QtGui import QCloseEvent, QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -20,7 +21,12 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.paths import get_icons_dir
-from core.theme_manager import ThemeManager, ThemePalette
+from core.theme_manager import (
+    ThemeManager,
+    ThemePalette,
+    attach_themed_icon,
+    recolor_widget_icons,
+)
 from modules.base import BaseModuleScreen
 from modules.calculator_module import CalculatorModule
 from modules.ebook_module import EbookReaderModule
@@ -51,6 +57,8 @@ class ChildScreenContainer(QWidget):
         super().__init__(parent)
         self.module = module
         self._theme_manager = theme_manager
+        self.setObjectName("SmartDeskScreen")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -67,9 +75,11 @@ class ChildScreenContainer(QWidget):
         bar_layout.setContentsMargins(16, 8, 16, 8)
         bar_layout.setSpacing(10)
 
-        self.back_btn = QPushButton("<- Home")
+        self.back_btn = QPushButton("Home")
         self.back_btn.setObjectName("BackHomeButton")
+        self.back_btn.setToolTip("Back to Home")
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.back_btn, "back")
         self.back_btn.clicked.connect(on_home)
         bar_layout.addWidget(self.back_btn)
 
@@ -103,15 +113,24 @@ class ChildScreenContainer(QWidget):
         self.mode_toggle.mode_selected.connect(theme_manager.set_mode)
         bar_layout.addWidget(self.mode_toggle)
 
-        self.about_btn = QPushButton("i")
+        self.about_btn = QPushButton("")
         self.about_btn.setObjectName("IconCircleButton")
+        self.about_btn.setAccessibleName("i")
         self.about_btn.setToolTip("About Satish Yadav & SmartDesk")
         self.about_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.about_btn, "info", size=16)
         self.about_btn.clicked.connect(on_about)
         bar_layout.addWidget(self.about_btn)
 
         layout.addWidget(self.top_bar)
         layout.addWidget(module, 1)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        qss = self._theme_manager.build_stylesheet(palette)
+        if self.styleSheet() != qss:
+            self.setStyleSheet(qss)
+        recolor_widget_icons(self.top_bar, palette)
+        self.module.apply_theme(palette)
 
 
 class SmartDeskWindow(QMainWindow):
@@ -126,6 +145,10 @@ class SmartDeskWindow(QMainWindow):
         super().__init__()
         self.db = db or DatabaseManager()
         self.theme_manager = ThemeManager(self.db, parent=self)
+        self.theme_manager.set_scoped_mode(True)
+        app = QApplication.instance()
+        if isinstance(app, QApplication) and app.styleSheet():
+            app.setStyleSheet("")
         self._active_module_id: str | None = None
         self._shutdown_completed = False
 
@@ -149,6 +172,9 @@ class SmartDeskWindow(QMainWindow):
         self._cards: dict[str, ModuleCard] = {}
         self._child_containers: dict[str, ChildScreenContainer] = {}
         self._background_statuses: dict[str, str] = {}
+        self._theme_epoch: int = 0
+        self._parent_theme_epoch: int = -1
+        self._module_theme_epoch: dict[str, int] = {}
 
         # Build Screen 1 (Parent Screen - Home Dashboard)
         self._parent_screen = self._build_parent_screen()
@@ -167,12 +193,15 @@ class SmartDeskWindow(QMainWindow):
             self._stack.addWidget(container)
 
         self.theme_manager.theme_changed.connect(self._on_theme_changed)
+        self.theme_manager.apply_to_app()
         self._apply_theme(self.theme_manager.palette)
         self._set_parent_window_chrome()
         self._refresh_status_strip()
 
     def _build_parent_screen(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("SmartDeskScreen")
+        page.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(0)
@@ -210,17 +239,21 @@ class SmartDeskWindow(QMainWindow):
         self.theme_dropdown.theme_selected.connect(self.theme_manager.set_theme)
         top_layout.addWidget(self.theme_dropdown)
 
-        self.parent_about_btn = QPushButton("i")
+        self.parent_about_btn = QPushButton("")
         self.parent_about_btn.setObjectName("IconCircleButton")
+        self.parent_about_btn.setAccessibleName("i")
         self.parent_about_btn.setToolTip("About Satish Yadav & SmartDesk")
         self.parent_about_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.parent_about_btn, "info", size=16)
         self.parent_about_btn.clicked.connect(self.show_about_dialog)
         top_layout.addWidget(self.parent_about_btn)
 
-        self.parent_close_btn = QPushButton("X")
+        self.parent_close_btn = QPushButton("")
         self.parent_close_btn.setObjectName("CloseButton")
+        self.parent_close_btn.setAccessibleName("X")
         self.parent_close_btn.setToolTip("Exit SmartDesk")
         self.parent_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.parent_close_btn, "close", size=16)
         self.parent_close_btn.clicked.connect(self.close)
         top_layout.addWidget(self.parent_close_btn)
 
@@ -301,22 +334,43 @@ class SmartDeskWindow(QMainWindow):
         if container is None or module is None:
             return
 
-        self._active_module_id = module_id
-        self._stack.setCurrentWidget(container)
-        self.setWindowTitle(f"SmartDesk — {module.title}")
-        if module.ico_path.exists():
-            self.setWindowIcon(QIcon(str(module.ico_path)))
-        module.on_activated()
+        self.setUpdatesEnabled(False)
+        try:
+            self._active_module_id = module_id
+            if self._module_theme_epoch.get(module_id, -1) != self._theme_epoch:
+                container.mode_toggle.set_mode(self.theme_manager.mode)
+                container.apply_theme(self.theme_manager.palette)
+                self._module_theme_epoch[module_id] = self._theme_epoch
+            self._stack.setCurrentWidget(container)
+            self.setWindowTitle(f"SmartDesk — {module.title}")
+            if module.ico_path.exists():
+                self.setWindowIcon(QIcon(str(module.ico_path)))
+            module.on_activated()
+        finally:
+            self.setUpdatesEnabled(True)
+            self.update()
 
     def return_to_home(self) -> None:
-        if self._active_module_id is not None:
-            module = self.modules.get(self._active_module_id)
-            if module is not None:
-                module.on_deactivated()
-        self._active_module_id = None
-        self._stack.setCurrentWidget(self._parent_screen)
-        self._set_parent_window_chrome()
-        self._refresh_status_strip()
+        self.setUpdatesEnabled(False)
+        try:
+            if self._active_module_id is not None:
+                module = self.modules.get(self._active_module_id)
+                if module is not None:
+                    module.on_deactivated()
+            self._active_module_id = None
+            if self._parent_theme_epoch != self._theme_epoch:
+                pal = self.theme_manager.palette
+                qss = self.theme_manager.build_stylesheet(pal)
+                if self._parent_screen.styleSheet() != qss:
+                    self._parent_screen.setStyleSheet(qss)
+                recolor_widget_icons(self.parent_top_bar, pal)
+                self._parent_theme_epoch = self._theme_epoch
+            self._stack.setCurrentWidget(self._parent_screen)
+            self._set_parent_window_chrome()
+            self._refresh_status_strip()
+        finally:
+            self.setUpdatesEnabled(True)
+            self.update()
 
     def _set_parent_window_chrome(self) -> None:
         self.setWindowTitle("SmartDesk")
@@ -354,23 +408,34 @@ class SmartDeskWindow(QMainWindow):
         if not isinstance(palette, ThemePalette):
             palette = self.theme_manager.palette
 
+        self._theme_epoch += 1
         self.parent_mode_toggle.set_mode(mode)
         self.theme_dropdown.set_theme(theme_name)
-        for container in self._child_containers.values():
-            container.mode_toggle.set_mode(mode)
         self._apply_theme(palette)
         self._theme_variant_badge.setText(f"{theme_name} • {active_variant} ({mode})")
 
     def _apply_theme(self, palette: ThemePalette) -> None:
-        self.theme_manager.apply_to_app(p=palette)
-        self.setPalette(self.theme_manager.build_qpalette(palette))
-        self.setStyleSheet(self.theme_manager.build_stylesheet(palette))
-        self._theme_variant_badge.setText(
-            f"{self.theme_manager.theme_name} • {self.theme_manager.active_variant} ({self.theme_manager.mode})"
-        )
-        for module in self.modules.values():
-            module.apply_theme(palette)
-        self.update()
+        self.setUpdatesEnabled(False)
+        try:
+            self.setPalette(self.theme_manager.build_qpalette(palette))
+            self._theme_variant_badge.setText(
+                f"{self.theme_manager.theme_name} • {self.theme_manager.active_variant} ({self.theme_manager.mode})"
+            )
+            active_id = self._active_module_id
+            if active_id is not None and active_id in self._child_containers:
+                container = self._child_containers[active_id]
+                container.mode_toggle.set_mode(self.theme_manager.mode)
+                container.apply_theme(palette)
+                self._module_theme_epoch[active_id] = self._theme_epoch
+            else:
+                qss = self.theme_manager.build_stylesheet(palette)
+                if self._parent_screen.styleSheet() != qss:
+                    self._parent_screen.setStyleSheet(qss)
+                recolor_widget_icons(self.parent_top_bar, palette)
+                self._parent_theme_epoch = self._theme_epoch
+        finally:
+            self.setUpdatesEnabled(True)
+            self.update()
 
     def perform_master_shutdown(self) -> None:
         """Stop all active streams/recordings, drain worker pool, and flush SQLite WAL."""

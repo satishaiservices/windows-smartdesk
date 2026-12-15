@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.database import DatabaseManager
+from core.theme_manager import attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -398,6 +399,8 @@ class CalculatorModule(BaseModuleScreen):
         hist_hdr.setObjectName("SecondaryLabel")
         clear_hist_btn = QPushButton("Clear History")
         clear_hist_btn.setObjectName("CalcClearHistoryBtn")
+        clear_hist_btn.setProperty("danger", True)
+        attach_themed_icon(clear_hist_btn, "delete", role="danger")
         clear_hist_btn.clicked.connect(self.clear_history)
         hist_hdr_row.addWidget(hist_hdr)
         hist_hdr_row.addStretch(1)
@@ -423,25 +426,25 @@ class CalculatorModule(BaseModuleScreen):
         meta_row = QHBoxLayout()
         self._angle_btn = QPushButton("DEG")
         self._angle_btn.setObjectName("CalcAngleBtn")
-        self._angle_btn.setFixedWidth(64)
+        self._angle_btn.setMinimumWidth(68)
         self._angle_btn.clicked.connect(self._toggle_angle_mode)
 
         self._second_btn = QPushButton("2nd")
         self._second_btn.setObjectName("CalcSecondBtn")
         self._second_btn.setCheckable(True)
-        self._second_btn.setFixedWidth(54)
+        self._second_btn.setMinimumWidth(60)
         self._second_btn.toggled.connect(self.toggle_second_mode)
 
         self._dms_btn = QPushButton("DMS")
         self._dms_btn.setObjectName("CalcDmsBtn")
         self._dms_btn.setToolTip("Convert between Decimal Degrees and ° ′ ″ (DMS)")
-        self._dms_btn.setFixedWidth(58)
+        self._dms_btn.setMinimumWidth(64)
         self._dms_btn.clicked.connect(self.toggle_dms)
 
         self._frac_btn = QPushButton("F↔D")
         self._frac_btn.setObjectName("CalcFracBtn")
         self._frac_btn.setCheckable(True)
-        self._frac_btn.setFixedWidth(64)
+        self._frac_btn.setMinimumWidth(68)
         self._frac_btn.clicked.connect(self._toggle_fraction_display)
 
         self._mem_label = QLabel("M: 0")
@@ -615,8 +618,9 @@ class CalculatorModule(BaseModuleScreen):
         self._unit_from = QComboBox()
         self._unit_from.currentTextChanged.connect(self._recompute_unit_conversion)
 
-        self._swap_units_btn = QPushButton("⇄ Swap Units")
+        self._swap_units_btn = QPushButton("Swap Units")
         self._swap_units_btn.setObjectName("ConverterSwapBtn")
+        attach_themed_icon(self._swap_units_btn, "convert")
         self._swap_units_btn.clicked.connect(self.swap_units)
 
         self._unit_to = QComboBox()

@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 from core.database import DatabaseManager
 from core.paths import get_user_data_dir
 from core.security import sanitize_file_path
-from core.theme_manager import ThemePalette
+from core.theme_manager import ThemePalette, attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -335,6 +335,8 @@ class SoundRecorderModule(BaseModuleScreen):
             btn.setProperty("segmented", True)
             btn.setChecked(mode_name == self._mode)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if mode_name == "Advance":
+                attach_themed_icon(btn, "equalizer", size=14)
             btn.clicked.connect(lambda _c=False, m=mode_name: self.set_recorder_mode(m))
             self._mode_group.addButton(btn)
             self._mode_buttons[mode_name] = btn
@@ -377,18 +379,24 @@ class SoundRecorderModule(BaseModuleScreen):
 
         self._record_btn = QPushButton("Record")
         self._record_btn.setObjectName("AccentButton")
+        attach_themed_icon(self._record_btn, "play", role="accent_text")
         self._record_btn.clicked.connect(self.start_recording)
 
         self._pause_btn = QPushButton("Pause")
         self._pause_btn.setEnabled(False)
+        attach_themed_icon(self._pause_btn, "pause")
         self._pause_btn.clicked.connect(self.toggle_pause)
 
         self._stop_btn = QPushButton("Stop & Save")
         self._stop_btn.setEnabled(False)
+        attach_themed_icon(self._stop_btn, "stop")
         self._stop_btn.clicked.connect(self.stop_recording)
 
         self._discard_btn = QPushButton("Discard")
+        self._discard_btn.setObjectName("DangerButton")
+        self._discard_btn.setProperty("danger", True)
         self._discard_btn.setEnabled(False)
+        attach_themed_icon(self._discard_btn, "delete", role="danger")
         self._discard_btn.clicked.connect(self.discard_recording)
 
         ctrl_row.addWidget(self._record_btn)
@@ -476,6 +484,7 @@ class SoundRecorderModule(BaseModuleScreen):
         conv_btn_row = QHBoxLayout()
         self._conv_run_btn = QPushButton("Convert Audio")
         self._conv_run_btn.setObjectName("AccentButton")
+        attach_themed_icon(self._conv_run_btn, "convert", role="accent_text")
         self._conv_run_btn.clicked.connect(self.run_audio_conversion)
         self._conv_status_lbl = QLabel("Ready")
         self._conv_status_lbl.setObjectName("MutedLabel")
@@ -508,10 +517,14 @@ class SoundRecorderModule(BaseModuleScreen):
         self._lib_search_input.textChanged.connect(self._filter_recordings_table)
 
         rename_btn = QPushButton("Rename")
+        attach_themed_icon(rename_btn, "edit")
         rename_btn.clicked.connect(self.rename_selected_recording)
         reveal_btn = QPushButton("Reveal in Folder")
         reveal_btn.clicked.connect(self.reveal_selected_recording)
         delete_btn = QPushButton("Delete")
+        delete_btn.setObjectName("DangerButton")
+        delete_btn.setProperty("danger", True)
+        attach_themed_icon(delete_btn, "delete", role="danger")
         delete_btn.clicked.connect(self.delete_selected_recording)
         lib_hdr_row.addWidget(lib_hdr)
         lib_hdr_row.addSpacing(12)
@@ -542,9 +555,11 @@ class SoundRecorderModule(BaseModuleScreen):
         scrub_row.setSpacing(10)
         self._lib_play_btn = QPushButton("Play")
         self._lib_play_btn.setObjectName("AccentButton")
+        attach_themed_icon(self._lib_play_btn, "play", role="accent_text")
         self._lib_play_btn.clicked.connect(self.toggle_library_playback)
 
         self._lib_stop_btn = QPushButton("Stop")
+        attach_themed_icon(self._lib_stop_btn, "stop")
         self._lib_stop_btn.clicked.connect(self.stop_library_playback)
 
         self._scrub_slider = QSlider(Qt.Orientation.Horizontal)

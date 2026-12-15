@@ -16,6 +16,8 @@ def test_sqlite_wal_mode_and_settings_roundtrip(tmp_path: Path) -> None:
     db = DatabaseManager(db_file)
     try:
         assert db.get_journal_mode() == "wal"
+        assert db.query_one("PRAGMA cache_size;")["cache_size"] == -65536
+        assert db.query_one("PRAGMA mmap_size;")["mmap_size"] >= 0
         db.set_setting("theme_name", "Aquatic Blue")
         assert db.get_setting("theme_name") == "Aquatic Blue"
         db.set_setting("theme_name", "Forest Emerald")

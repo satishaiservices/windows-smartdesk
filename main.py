@@ -6,7 +6,7 @@ import ctypes
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QFont, QIcon, QPixmapCache
 from PySide6.QtWidgets import QApplication
 
 from core.app_shell import PARENT_ICO, SmartDeskWindow
@@ -25,8 +25,9 @@ def _configure_windows_app_id() -> None:
 
 
 def configure_application_style_and_fonts(app: QApplication) -> None:
-    """Force Fusion style (preventing Windows 11 dark-mode bleed) and crisp Segoe UI typography."""
+    """Force Fusion style, crisp Segoe UI typography, and 512 MB QPixmapCache."""
     app.setStyle("Fusion")
+    QPixmapCache.setCacheLimit(512 * 1024)
     default_font = QFont("Segoe UI", 10)
     default_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     app.setFont(default_font)

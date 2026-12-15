@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
+from core.theme_manager import attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -290,10 +291,11 @@ class WeatherAppModule(BaseModuleScreen):
     def create_action_controls(self) -> list[QWidget]:
         self._unit_btn = QPushButton(f"°{self._unit}")
         self._unit_btn.setObjectName("WeatherUnitBtn")
-        self._unit_btn.setFixedWidth(54)
+        self._unit_btn.setMinimumWidth(58)
         self._unit_btn.clicked.connect(self.toggle_unit)
 
         refresh_btn = QPushButton("Refresh")
+        attach_themed_icon(refresh_btn, "refresh")
         refresh_btn.clicked.connect(self.refresh_active_weather)
         return [self._unit_btn, refresh_btn]
 
@@ -312,10 +314,12 @@ class WeatherAppModule(BaseModuleScreen):
 
         search_btn = QPushButton("Search")
         search_btn.setObjectName("AccentButton")
+        attach_themed_icon(search_btn, "search", role="accent_text")
         search_btn.clicked.connect(self._search_and_select_first)
 
         save_city_btn = QPushButton("+ Save City")
         save_city_btn.setObjectName("WeatherSaveCityBtn")
+        attach_themed_icon(save_city_btn, "save")
         save_city_btn.clicked.connect(self.save_current_city)
 
         search_row.addWidget(self._search_input, 1)
@@ -611,20 +615,18 @@ class WeatherAppModule(BaseModuleScreen):
             chip_l.setSpacing(2)
 
             btn = QPushButton(f"{row['name']}")
-            btn.setFlat(True)
+            btn.setObjectName("ChipCityButton")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet("border: none; padding: 2px 4px; background: transparent;")
             btn.clicked.connect(
                 lambda _c=False, r=row: self.select_city(
                     str(r["name"]), float(r["latitude"]), float(r["longitude"]), str(r.get("country", ""))
                 )
             )
             rm_btn = QPushButton("×")
-            rm_btn.setFlat(True)
-            rm_btn.setFixedSize(20, 20)
+            rm_btn.setObjectName("ChipRemoveButton")
+            rm_btn.setFixedSize(22, 22)
             rm_btn.setToolTip(f"Remove {row['name']}")
             rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            rm_btn.setStyleSheet("border: none; padding: 0px; font-weight: 700; background: transparent;")
             cid = int(row["id"])
             rm_btn.clicked.connect(lambda _c=False, c_id=cid: self.remove_saved_city(c_id))
 

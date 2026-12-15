@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import time
 
 from PySide6.QtCore import QThreadPool
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette, QPixmapCache
 
+from core.app_shell import SmartDeskWindow
 from core.database import DatabaseManager
 from core.theme_manager import (
     AUTO_CHECK_INTERVAL_MS,
@@ -15,6 +17,7 @@ from core.theme_manager import (
     THEMES,
     THEME_NAMES,
     ThemeManager,
+    recolor_icon,
     resolve_auto_variant,
 )
 from main import configure_application_style_and_fonts
@@ -73,12 +76,14 @@ def test_theme_manager_auto_timer_and_persistence(qapp, tmp_path: Path) -> None:
     assert qapp.font().family() == "Segoe UI"
     assert qapp.font().pointSize() == 10
     assert qapp.font().styleStrategy() == QFont.StyleStrategy.PreferAntialias
+    assert QPixmapCache.cacheLimit() == 512 * 1024
 
     emitted_payloads: list[dict] = []
     fake_now = [datetime(2026, 12, 14, 10, 0)]
     db = DatabaseManager(tmp_path / "themes.db")
     try:
         tm = ThemeManager(db, clock_fn=lambda: fake_now[0])
+        assert len(tm._compiled_cache) == 20
         tm.theme_changed.connect(emitted_payloads.append)
         assert tm.theme_name == "Dark Coffee & Latte"
         assert tm.mode == "Auto"
@@ -92,9 +97,11 @@ def test_theme_manager_auto_timer_and_persistence(qapp, tmp_path: Path) -> None:
         assert tm.active_variant == "Night"
         assert qapp.palette().color(QPalette.ColorRole.Window).name().lower() == "#1a120d"
 
-        # Switch theme and mode to Day -> verify dict signal, app palette, and SQLite persistence
+        # Switch theme and mode to Day -> verify debounced persistence + immediate UI palette/QSS
         tm.set_theme("Royal Lavender")
         tm.set_mode("Day")
+        assert tm._persist_timer.isActive()
+        tm.flush_pending_persistence()
         QThreadPool.globalInstance().waitForDone(2000)
 
         assert emitted_payloads
@@ -110,3 +117,54 @@ def test_theme_manager_auto_timer_and_persistence(qapp, tmp_path: Path) -> None:
         tm.stop()
     finally:
         db.flush_and_close()
+
+
+def test_precompiled_cache_recolor_icon_and_fast_switch_latency(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    configure_application_style_and_fonts(qapp)
+
+    # Verify recolor_icon tints monochrome glyph accurately via SourceIn
+    tinted = recolor_icon("play", "#FF3366", size=24)
+    pm = tinted.pixmap(24, 24)
+    assert not pm.isNull()
+    img = pm.toImage()
+    opaque_colors = {
+        img.pixelColor(x, y).name().lower()
+        for x in range(24)
+        for y in range(24)
+        if img.pixelColor(x, y).alpha() > 200
+    }
+    assert "#ff3366" in opaque_colors
+
+    db = DatabaseManager(tmp_path / "fast_switch.db")
+    win = SmartDeskWindow(db=db, enable_multimedia=False, auto_fetch=False)
+    try:
+        win.show()
+        qapp.processEvents()
+
+        # Measure theme + Day/Night switching while Parent screen is visible (< 50 ms per switch)
+        t0 = time.perf_counter()
+        win.theme_manager.set_mode("Night")
+        t1 = time.perf_counter()
+        win.theme_manager.set_theme("Aquatic Blue")
+        t2 = time.perf_counter()
+        win.theme_manager.set_mode("Day")
+        t3 = time.perf_counter()
+
+        assert (t1 - t0) * 1000.0 < 50.0, f"Night switch took {(t1 - t0) * 1000.0:.1f} ms"
+        assert (t2 - t1) * 1000.0 < 50.0, f"Theme switch took {(t2 - t1) * 1000.0:.1f} ms"
+        assert (t3 - t2) * 1000.0 < 50.0, f"Day switch took {(t3 - t2) * 1000.0:.1f} ms"
+
+        # Inactive child screens sync lazily when opened
+        win.open_module("notes")
+        notes_container = win._child_containers["notes"]
+        assert notes_container.mode_toggle.current_mode() == "Day"
+        assert win._module_theme_epoch["notes"] == win._theme_epoch
+
+        # Switching to Night while child is active propagates immediately in < 50 ms
+        t4 = time.perf_counter()
+        win.theme_manager.set_mode("Night")
+        t5 = time.perf_counter()
+        assert (t5 - t4) * 1000.0 < 50.0, f"Child Night switch took {(t5 - t4) * 1000.0:.1f} ms"
+        assert notes_container.mode_toggle.current_mode() == "Night"
+    finally:
+        win.perform_master_shutdown()

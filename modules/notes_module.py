@@ -47,6 +47,7 @@ from core.security import (
     is_encrypted_note,
     sanitize_file_path,
 )
+from core.theme_manager import attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -471,17 +472,19 @@ class _ChecklistRowWidget(QWidget):
         layout.addWidget(self.stack, 1)
 
         self.edit_btn = QPushButton("Edit")
-        self.edit_btn.setFlat(True)
+        self.edit_btn.setObjectName("CompactButton")
         self.edit_btn.setToolTip("Edit checklist item inline")
         self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.edit_btn, "edit", size=14)
         self.edit_btn.clicked.connect(self.begin_inline_edit)
         layout.addWidget(self.edit_btn)
 
-        self.del_btn = QPushButton("×")
-        self.del_btn.setFlat(True)
-        self.del_btn.setFixedWidth(24)
+        self.del_btn = QPushButton("Delete")
+        self.del_btn.setObjectName("DangerButton")
+        self.del_btn.setProperty("danger", True)
         self.del_btn.setToolTip("Delete checklist item")
         self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.del_btn, "delete", role="danger", size=14)
         self.del_btn.clicked.connect(lambda _c=False: on_delete(self._index))
         layout.addWidget(self.del_btn)
 
@@ -542,8 +545,9 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._load_notes_async()
 
     def create_action_controls(self) -> list[QWidget]:
-        new_btn = QPushButton("+ New Note")
+        new_btn = QPushButton("New Note")
         new_btn.setObjectName("AccentButton")
+        attach_themed_icon(new_btn, "plus", role="accent_text")
         new_btn.clicked.connect(self.create_new_note)
 
         self._lock_btn = QPushButton("Lock")
@@ -551,6 +555,7 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._lock_btn.clicked.connect(self._prompt_toggle_lock)
 
         export_btn = QPushButton("Export")
+        attach_themed_icon(export_btn, "export")
         export_menu = QMenu(export_btn)
         export_menu.addAction("Plain Text (.txt)", lambda: self.prompt_export("txt"))
         export_menu.addAction("Microsoft Word (.docx)", lambda: self.prompt_export("docx"))
@@ -588,6 +593,7 @@ class NotesChecklistsModule(BaseModuleScreen):
         sync_btn_row = QHBoxLayout()
         save_sync_btn = QPushButton("Save & Sync Now")
         save_sync_btn.setObjectName("AccentButton")
+        attach_themed_icon(save_sync_btn, "save", role="accent_text")
         save_sync_btn.clicked.connect(self.trigger_online_sync)
         self._pull_sync_btn = QPushButton("Pull / Restore from Remote")
         self._pull_sync_btn.clicked.connect(lambda _c=False: self.pull_online_sync())
@@ -617,6 +623,9 @@ class NotesChecklistsModule(BaseModuleScreen):
         lbl = QLabel("Notes & Checklists")
         lbl.setObjectName("SecondaryLabel")
         del_btn = QPushButton("Delete")
+        del_btn.setObjectName("DangerButton")
+        del_btn.setProperty("danger", True)
+        attach_themed_icon(del_btn, "delete", role="danger")
         del_btn.clicked.connect(self.delete_current_note)
         lhdr.addWidget(lbl)
         lhdr.addStretch(1)
@@ -765,8 +774,10 @@ class NotesChecklistsModule(BaseModuleScreen):
         ink_bar.addWidget(self._ink_swatch_combo)
 
         undo_btn = QPushButton("Undo")
+        attach_themed_icon(undo_btn, "undo")
         undo_btn.clicked.connect(lambda: self._ink_canvas.undo())
         redo_btn = QPushButton("Redo")
+        attach_themed_icon(redo_btn, "redo")
         redo_btn.clicked.connect(lambda: self._ink_canvas.redo())
         ink_bar.addStretch(1)
         ink_bar.addWidget(undo_btn)

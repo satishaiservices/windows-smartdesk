@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+import threading
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QByteArray, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache
+from PySide6.QtWidgets import QAbstractButton, QApplication, QWidget
+import shiboken6
 
 from core.database import DatabaseManager
 from core.workers import submit_task
@@ -576,11 +579,11 @@ THEMES: dict[str, ThemeDefinition] = {
             "text_primary": "#2E230B",
             "text_secondary": "#7D5A10",
             "text_muted": "#867144",
-            "accent": "#B87D0E",
-            "accent_hover": "#986609",
+            "accent": "#946105",
+            "accent_hover": "#784E03",
             "accent_text": "#FFFFFF",
             "border": "#DECFA8",
-            "border_hover": "#B87D0E",
+            "border_hover": "#946105",
             "badge_bg": "#EFE1BE",
             "badge_text": "#6B4C0B",
             "danger": "#BC3939",
@@ -622,169 +625,311 @@ def resolve_auto_variant(now: datetime | None = None) -> str:
     return "Day" if 6 <= current.hour < 18 else "Night"
 
 
-class ThemeManager(QObject):
-    """Manages 10 themes, Day/Night/Auto modes, 30s auto timer, QPalette & QSS sync."""
+_GLYPH_NAMES = frozenset(
+    {
+        "back",
+        "info",
+        "edit",
+        "delete",
+        "undo",
+        "redo",
+        "play",
+        "pause",
+        "stop",
+        "equalizer",
+        "save",
+        "convert",
+        "export",
+        "close",
+        "refresh",
+        "plus",
+        "search",
+    }
+)
 
-    theme_changed = Signal(dict)  # Emits full theme payload dict on every theme/mode change
 
-    def __init__(
-        self,
-        db: DatabaseManager,
-        clock_fn: Callable[[], datetime] | None = None,
-        parent: QObject | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._db = db
-        self._clock_fn = clock_fn or datetime.now
+def _draw_toolbar_glyph_pixmap(name: str, size: int = 18) -> QPixmap:
+    """Draw a monochrome (#000000 on transparent) crisp vector glyph template."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    ink = QColor("#000000")
+    stroke = max(1.6, size * 0.11)
+    pen = QPen(ink, stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    s = float(size)
 
-        saved_theme = self._db.get_setting("theme_name", DEFAULT_THEME_NAME) or DEFAULT_THEME_NAME
-        saved_mode = self._db.get_setting("theme_mode", DEFAULT_MODE) or DEFAULT_MODE
+    if name == "back":
+        p.drawLine(QPointF(s * 0.78, s * 0.50), QPointF(s * 0.24, s * 0.50))
+        p.drawLine(QPointF(s * 0.48, s * 0.24), QPointF(s * 0.22, s * 0.50))
+        p.drawLine(QPointF(s * 0.48, s * 0.76), QPointF(s * 0.22, s * 0.50))
+    elif name == "info":
+        p.drawEllipse(QRectF(s * 0.14, s * 0.14, s * 0.72, s * 0.72))
+        p.drawLine(QPointF(s * 0.50, s * 0.45), QPointF(s * 0.50, s * 0.72))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.31), stroke * 0.65, stroke * 0.65)
+    elif name == "edit":
+        path = QPainterPath()
+        path.moveTo(s * 0.22, s * 0.78)
+        path.lineTo(s * 0.28, s * 0.58)
+        path.lineTo(s * 0.68, s * 0.18)
+        path.lineTo(s * 0.82, s * 0.32)
+        path.lineTo(s * 0.42, s * 0.72)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.58, s * 0.28), QPointF(s * 0.72, s * 0.42))
+    elif name == "delete":
+        p.drawLine(QPointF(s * 0.20, s * 0.28), QPointF(s * 0.80, s * 0.28))
+        p.drawLine(QPointF(s * 0.38, s * 0.18), QPointF(s * 0.62, s * 0.18))
+        p.drawRoundedRect(QRectF(s * 0.27, s * 0.28, s * 0.46, s * 0.54), s * 0.08, s * 0.08)
+        p.drawLine(QPointF(s * 0.42, s * 0.42), QPointF(s * 0.42, s * 0.68))
+        p.drawLine(QPointF(s * 0.58, s * 0.42), QPointF(s * 0.58, s * 0.68))
+    elif name == "undo":
+        p.drawArc(QRectF(s * 0.24, s * 0.32, s * 0.56, s * 0.48), 20 * 16, 175 * 16)
+        p.drawLine(QPointF(s * 0.34, s * 0.22), QPointF(s * 0.20, s * 0.38))
+        p.drawLine(QPointF(s * 0.20, s * 0.38), QPointF(s * 0.40, s * 0.44))
+    elif name == "redo":
+        p.drawArc(QRectF(s * 0.20, s * 0.32, s * 0.56, s * 0.48), -15 * 16, 175 * 16)
+        p.drawLine(QPointF(s * 0.66, s * 0.22), QPointF(s * 0.80, s * 0.38))
+        p.drawLine(QPointF(s * 0.80, s * 0.38), QPointF(s * 0.60, s * 0.44))
+    elif name == "play":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        tri = QPainterPath()
+        tri.moveTo(s * 0.28, s * 0.18)
+        tri.lineTo(s * 0.80, s * 0.50)
+        tri.lineTo(s * 0.28, s * 0.82)
+        tri.closeSubpath()
+        p.drawPath(tri)
+    elif name == "pause":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawRoundedRect(QRectF(s * 0.25, s * 0.20, s * 0.18, s * 0.60), s * 0.05, s * 0.05)
+        p.drawRoundedRect(QRectF(s * 0.57, s * 0.20, s * 0.18, s * 0.60), s * 0.05, s * 0.05)
+    elif name == "stop":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), s * 0.08, s * 0.08)
+    elif name == "equalizer":
+        p.drawLine(QPointF(s * 0.25, s * 0.78), QPointF(s * 0.25, s * 0.42))
+        p.drawLine(QPointF(s * 0.50, s * 0.78), QPointF(s * 0.50, s * 0.20))
+        p.drawLine(QPointF(s * 0.75, s * 0.78), QPointF(s * 0.75, s * 0.34))
+        p.setBrush(ink)
+        p.drawEllipse(QPointF(s * 0.25, s * 0.38), s * 0.07, s * 0.07)
+        p.drawEllipse(QPointF(s * 0.50, s * 0.56), s * 0.07, s * 0.07)
+        p.drawEllipse(QPointF(s * 0.75, s * 0.30), s * 0.07, s * 0.07)
+    elif name == "save":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), s * 0.08, s * 0.08)
+        p.drawRect(QRectF(s * 0.32, s * 0.18, s * 0.36, s * 0.22))
+        p.drawRect(QRectF(s * 0.30, s * 0.54, s * 0.40, s * 0.28))
+    elif name == "convert":
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 25 * 16, 140 * 16)
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 205 * 16, 140 * 16)
+        p.drawLine(QPointF(s * 0.66, s * 0.18), QPointF(s * 0.78, s * 0.32))
+        p.drawLine(QPointF(s * 0.78, s * 0.32), QPointF(s * 0.60, s * 0.36))
+    elif name == "export":
+        p.drawLine(QPointF(s * 0.50, s * 0.62), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.32, s * 0.36), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.68, s * 0.36), QPointF(s * 0.50, s * 0.18))
+        p.drawLine(QPointF(s * 0.22, s * 0.60), QPointF(s * 0.22, s * 0.80))
+        p.drawLine(QPointF(s * 0.22, s * 0.80), QPointF(s * 0.78, s * 0.80))
+        p.drawLine(QPointF(s * 0.78, s * 0.80), QPointF(s * 0.78, s * 0.60))
+    elif name == "close":
+        p.drawLine(QPointF(s * 0.26, s * 0.26), QPointF(s * 0.74, s * 0.74))
+        p.drawLine(QPointF(s * 0.74, s * 0.26), QPointF(s * 0.26, s * 0.74))
+    elif name == "refresh":
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 30 * 16, 285 * 16)
+        p.drawLine(QPointF(s * 0.64, s * 0.18), QPointF(s * 0.78, s * 0.32))
+        p.drawLine(QPointF(s * 0.78, s * 0.32), QPointF(s * 0.58, s * 0.36))
+    elif name == "plus":
+        p.drawLine(QPointF(s * 0.50, s * 0.22), QPointF(s * 0.50, s * 0.78))
+        p.drawLine(QPointF(s * 0.22, s * 0.50), QPointF(s * 0.78, s * 0.50))
+    else:  # search or fallback dot
+        p.drawEllipse(QRectF(s * 0.20, s * 0.20, s * 0.44, s * 0.44))
+        p.drawLine(QPointF(s * 0.58, s * 0.58), QPointF(s * 0.80, s * 0.80))
+    p.end()
+    return pm
 
-        self._theme_name = saved_theme if saved_theme in THEMES else DEFAULT_THEME_NAME
-        self._mode = saved_mode if saved_mode in VALID_MODES else DEFAULT_MODE
-        self._active_variant = self._compute_variant()
 
-        self._auto_timer = QTimer(self)
-        self._auto_timer.setInterval(AUTO_CHECK_INTERVAL_MS)
-        self._auto_timer.timeout.connect(self._on_auto_tick)
-        if self._mode == "Auto":
-            self._auto_timer.start()
+def recolor_icon(
+    icon_or_svg_path: QIcon | str | Path,
+    hex_color: str,
+    size: int = 18,
+) -> QIcon:
+    """Tint a QIcon, SVG/image path, or built-in glyph name using CompositionMode_SourceIn."""
+    norm_color = QColor(hex_color).name()
+    cache_key: str | None = None
+    if isinstance(icon_or_svg_path, (str, Path)):
+        raw_str = str(icon_or_svg_path)
+        if len(raw_str) < 256:
+            cache_key = f"sd_recolor:{raw_str}:{norm_color}:{size}"
+            cached = QPixmapCache.find(cache_key)
+            if cached is not None and not cached.isNull():
+                return QIcon(cached)
 
-    @property
-    def theme_name(self) -> str:
-        return self._theme_name
+    base_pm = QPixmap(size, size)
+    base_pm.fill(Qt.GlobalColor.transparent)
+    if isinstance(icon_or_svg_path, QIcon):
+        extracted = icon_or_svg_path.pixmap(QSize(size, size))
+        if not extracted.isNull():
+            base_pm = extracted
+    else:
+        raw_str = str(icon_or_svg_path)
+        if raw_str in _GLYPH_NAMES:
+            base_pm = _draw_toolbar_glyph_pixmap(raw_str, size=size)
+        elif raw_str.lstrip().startswith("<svg") or raw_str.lower().endswith(".svg"):
+            try:
+                from PySide6.QtSvg import QSvgRenderer  # type: ignore[import-not-found]
 
-    @property
-    def mode(self) -> str:
-        return self._mode
-
-    @property
-    def active_variant(self) -> str:
-        return self._active_variant
-
-    @property
-    def palette(self) -> ThemePalette:
-        theme = THEMES[self._theme_name]
-        return theme.day if self._active_variant == "Day" else theme.night
-
-    def current_payload(self) -> dict[str, Any]:
-        pal = self.palette
-        return {
-            "theme_name": self._theme_name,
-            "mode": self._mode,
-            "active_variant": self._active_variant,
-            "palette": pal,
-            **pal.to_dict(),
-        }
-
-    def _compute_variant(self) -> str:
-        if self._mode == "Auto":
-            return resolve_auto_variant(self._clock_fn())
-        return self._mode
-
-    def set_theme(self, theme_name: str, persist: bool = True) -> None:
-        if theme_name not in THEMES:
-            raise ValueError(f"Unknown theme: {theme_name}")
-        if theme_name == self._theme_name:
-            return
-        self._theme_name = theme_name
-        if persist:
-            submit_task(self._db.set_setting, "theme_name", theme_name)
-        self._emit_change()
-
-    def set_mode(self, mode: str, persist: bool = True) -> None:
-        if mode not in VALID_MODES:
-            raise ValueError(f"Invalid theme mode: {mode}")
-        self._mode = mode
-        if mode == "Auto":
-            if not self._auto_timer.isActive():
-                self._auto_timer.start()
+                renderer = (
+                    QSvgRenderer(QByteArray(raw_str.encode("utf-8")))
+                    if raw_str.lstrip().startswith("<svg")
+                    else QSvgRenderer(raw_str)
+                )
+                if renderer.isValid():
+                    p_svg = QPainter(base_pm)
+                    p_svg.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    renderer.render(p_svg, QRectF(0, 0, size, size))
+                    p_svg.end()
+            except ImportError:
+                loaded = QPixmap(raw_str)
+                if not loaded.isNull():
+                    base_pm = loaded.scaled(
+                        size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                    )
         else:
-            self._auto_timer.stop()
+            loaded = QPixmap(raw_str)
+            if not loaded.isNull():
+                base_pm = loaded.scaled(
+                    size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
 
-        self._active_variant = self._compute_variant()
-        if persist:
-            submit_task(self._db.set_setting, "theme_mode", mode)
-        self._emit_change()
+    tinted = QPixmap(base_pm.size())
+    tinted.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(tinted)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.drawPixmap(0, 0, base_pm)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(tinted.rect(), QColor(norm_color))
+    painter.end()
 
-    def check_auto_schedule(self) -> bool:
-        """Re-evaluate Auto mode against current clock; emit signal if variant flipped."""
-        if self._mode != "Auto":
-            return False
-        new_variant = self._compute_variant()
-        if new_variant != self._active_variant:
-            self._active_variant = new_variant
-            self._emit_change()
-            return True
-        return False
+    if cache_key is not None:
+        QPixmapCache.insert(cache_key, tinted)
+    return QIcon(tinted)
 
-    def _on_auto_tick(self) -> None:
-        self.check_auto_schedule()
 
-    def _emit_change(self) -> None:
-        self.apply_to_app()
-        self.theme_changed.emit(self.current_payload())
+def _resolve_button_icon_hex(button: QAbstractButton, palette: ThemePalette) -> str:
+    role = str(button.property("smartdesk_icon_role") or "text_primary")
+    is_accent = (
+        role == "accent_text"
+        or button.objectName() == "AccentButton"
+        or bool(button.property("primary"))
+        or (button.isCheckable() and button.isChecked())
+    )
+    if is_accent:
+        return palette.accent_text
+    if role == "danger" or button.objectName() == "DangerButton" or bool(button.property("danger")):
+        return palette.danger
+    return palette.text_primary
 
-    def stop(self) -> None:
-        self._auto_timer.stop()
 
-    def build_qpalette(self, p: ThemePalette | None = None) -> QPalette:
-        """Construct an explicit QPalette so Windows 11 OS dark mode cannot bleed through."""
-        pal = p or self.palette
-        qp = QPalette()
+def attach_themed_icon(
+    button: QAbstractButton,
+    glyph_name: str,
+    role: str = "text_primary",
+    size: int = 16,
+    palette: ThemePalette | None = None,
+) -> None:
+    """Bind a dynamic toolbar/action glyph to a button and tint it immediately."""
+    button.setProperty("smartdesk_icon_glyph", glyph_name)
+    button.setProperty("smartdesk_icon_role", role)
+    button.setProperty("smartdesk_icon_size", int(size))
+    button.setIconSize(QSize(size, size))
 
-        c_bg = QColor(pal.bg_primary)
-        c_sec = QColor(pal.bg_secondary)
-        c_card = QColor(pal.card_bg)
-        c_input = QColor(pal.input_bg)
-        c_btn = QColor(pal.button_bg)
-        c_text = QColor(pal.text_primary)
-        c_muted = QColor(pal.text_muted)
-        c_accent = QColor(pal.accent)
-        c_accent_text = QColor(pal.accent_text)
+    pal = palette or THEMES[DEFAULT_THEME_NAME].day
+    button.setIcon(recolor_icon(glyph_name, _resolve_button_icon_hex(button, pal), size=size))
 
-        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
-            qp.setColor(group, QPalette.ColorRole.Window, c_bg)
-            qp.setColor(group, QPalette.ColorRole.WindowText, c_text)
-            qp.setColor(group, QPalette.ColorRole.Base, c_input)
-            qp.setColor(group, QPalette.ColorRole.AlternateBase, c_sec)
-            qp.setColor(group, QPalette.ColorRole.ToolTipBase, c_card)
-            qp.setColor(group, QPalette.ColorRole.ToolTipText, c_text)
-            qp.setColor(group, QPalette.ColorRole.Text, c_text)
-            qp.setColor(group, QPalette.ColorRole.Button, c_btn)
-            qp.setColor(group, QPalette.ColorRole.ButtonText, c_text)
-            qp.setColor(group, QPalette.ColorRole.BrightText, c_accent_text)
-            qp.setColor(group, QPalette.ColorRole.Link, c_accent)
-            qp.setColor(group, QPalette.ColorRole.Highlight, c_accent)
-            qp.setColor(group, QPalette.ColorRole.HighlightedText, c_accent_text)
-            qp.setColor(group, QPalette.ColorRole.PlaceholderText, c_muted)
+    if button.isCheckable() and not button.property("_smartdesk_toggle_wired"):
+        button.setProperty("_smartdesk_toggle_wired", True)
 
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, c_bg)
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, c_muted)
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, c_sec)
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, c_muted)
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, c_sec)
-        qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, c_muted)
-        return qp
+        def _on_toggled(_checked: bool, b: QAbstractButton = button) -> None:
+            if not shiboken6.isValid(b):
+                return
+            g = b.property("smartdesk_icon_glyph")
+            s = int(b.property("smartdesk_icon_size") or 16)
+            if isinstance(g, str) and g:
+                cur_pal = THEMES[DEFAULT_THEME_NAME].day
+                app = QApplication.instance()
+                if app is not None:
+                    win = b.window()
+                    tm = getattr(win, "theme_manager", None)
+                    if tm is not None:
+                        cur_pal = tm.palette
+                b.setIcon(recolor_icon(g, _resolve_button_icon_hex(b, cur_pal), size=s))
 
-    def apply_to_app(self, app: QApplication | None = None, p: ThemePalette | None = None) -> None:
-        """Apply both QPalette and QSS across QApplication and every open top-level window."""
-        target_app = app or QApplication.instance()
-        if not isinstance(target_app, QApplication):
-            return
-        pal = p or self.palette
-        target_app.setPalette(self.build_qpalette(pal))
-        qss = self.build_stylesheet(pal)
-        target_app.setStyleSheet(qss)
-        for widget in target_app.topLevelWidgets():
-            widget.setPalette(self.build_qpalette(pal))
-            widget.update()
+        button.toggled.connect(_on_toggled)
 
-    def build_stylesheet(self, p: ThemePalette | None = None) -> str:
-        """Generate a comprehensive Windows 11 stylesheet covering all widgets."""
-        pal = p or self.palette
-        return f"""
-        QMainWindow, QWidget#SmartDeskRoot, QDialog, QMessageBox {{
+
+def recolor_widget_icons(root: QWidget, palette: ThemePalette) -> None:
+    """Dynamically recolor all themed button icons under `root` for `palette`."""
+    candidates: list[QAbstractButton] = []
+    if isinstance(root, QAbstractButton):
+        candidates.append(root)
+    candidates.extend(root.findChildren(QAbstractButton))
+    for btn in candidates:
+        glyph = btn.property("smartdesk_icon_glyph")
+        if isinstance(glyph, str) and glyph:
+            size = int(btn.property("smartdesk_icon_size") or 16)
+            btn.setIcon(recolor_icon(glyph, _resolve_button_icon_hex(btn, palette), size=size))
+
+
+def _construct_qpalette(pal: ThemePalette) -> QPalette:
+    """Construct an explicit QPalette so Windows 11 OS dark mode cannot bleed through."""
+    qp = QPalette()
+
+    c_bg = QColor(pal.bg_primary)
+    c_sec = QColor(pal.bg_secondary)
+    c_card = QColor(pal.card_bg)
+    c_input = QColor(pal.input_bg)
+    c_btn = QColor(pal.button_bg)
+    c_text = QColor(pal.text_primary)
+    c_muted = QColor(pal.text_muted)
+    c_accent = QColor(pal.accent)
+    c_accent_text = QColor(pal.accent_text)
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        qp.setColor(group, QPalette.ColorRole.Window, c_bg)
+        qp.setColor(group, QPalette.ColorRole.WindowText, c_text)
+        qp.setColor(group, QPalette.ColorRole.Base, c_input)
+        qp.setColor(group, QPalette.ColorRole.AlternateBase, c_sec)
+        qp.setColor(group, QPalette.ColorRole.ToolTipBase, c_card)
+        qp.setColor(group, QPalette.ColorRole.ToolTipText, c_text)
+        qp.setColor(group, QPalette.ColorRole.Text, c_text)
+        qp.setColor(group, QPalette.ColorRole.Button, c_btn)
+        qp.setColor(group, QPalette.ColorRole.ButtonText, c_text)
+        qp.setColor(group, QPalette.ColorRole.BrightText, c_accent_text)
+        qp.setColor(group, QPalette.ColorRole.Link, c_accent)
+        qp.setColor(group, QPalette.ColorRole.Highlight, c_accent)
+        qp.setColor(group, QPalette.ColorRole.HighlightedText, c_accent_text)
+        qp.setColor(group, QPalette.ColorRole.PlaceholderText, c_muted)
+
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, c_bg)
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, c_muted)
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, c_sec)
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, c_muted)
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, c_sec)
+    qp.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, c_muted)
+    return qp
+
+
+def _construct_stylesheet(pal: ThemePalette) -> str:
+    """Compile a complete high-contrast Windows 11 stylesheet for `pal`."""
+    return f"""
+        QMainWindow, QWidget#SmartDeskRoot, QWidget#SmartDeskScreen, QDialog, QMessageBox {{
             background-color: {pal.bg_primary};
             color: {pal.text_primary};
             font-family: "Segoe UI", sans-serif;
@@ -855,54 +1000,126 @@ class ThemeManager(QObject):
             border-radius: 12px;
         }}
 
-        QPushButton {{
+        QPushButton, QToolButton {{
             background-color: {pal.button_bg};
             color: {pal.text_primary};
             border: 1px solid {pal.border};
             border-radius: 8px;
             padding: 6px 12px;
+            min-height: 30px;
             font-weight: 600;
         }}
 
-        QPushButton:hover {{
+        QPushButton:hover, QToolButton:hover {{
             background-color: {pal.card_hover};
             border-color: {pal.border_hover};
+            color: {pal.text_primary};
         }}
 
-        QPushButton:pressed {{
+        QPushButton:pressed, QToolButton:pressed {{
             background-color: {pal.bg_secondary};
+            color: {pal.text_primary};
         }}
 
-        QPushButton:checked {{
+        QPushButton:checked, QToolButton:checked {{
             background-color: {pal.accent};
             color: {pal.accent_text};
             border-color: {pal.accent};
         }}
 
-        QPushButton:disabled {{
+        QPushButton:disabled, QToolButton:disabled {{
             background-color: {pal.bg_secondary};
             color: {pal.text_muted};
             border-color: {pal.border};
         }}
 
-        QPushButton#AccentButton {{
+        QPushButton#AccentButton, QPushButton[primary="true"], QToolButton[primary="true"] {{
             background-color: {pal.accent};
             color: {pal.accent_text};
             border: 1px solid {pal.accent};
+            padding: 6px 12px;
+            min-height: 30px;
+            font-weight: 700;
         }}
 
-        QPushButton#AccentButton:hover {{
+        QPushButton#AccentButton:hover, QPushButton[primary="true"]:hover, QToolButton[primary="true"]:hover {{
             background-color: {pal.accent_hover};
             border-color: {pal.accent_hover};
+            color: {pal.accent_text};
+        }}
+
+        QPushButton#DangerButton, QPushButton[danger="true"], QToolButton[danger="true"] {{
+            background-color: {pal.button_bg};
+            color: {pal.danger};
+            border: 1.5px solid {pal.danger};
+            border-radius: 8px;
+            padding: 6px 12px;
+            min-height: 30px;
+            font-weight: 700;
+        }}
+
+        QPushButton#DangerButton:hover, QPushButton[danger="true"]:hover, QToolButton[danger="true"]:hover {{
+            background-color: {pal.danger};
+            color: #FFFFFF;
+            border-color: {pal.danger};
+        }}
+
+        QPushButton#CompactButton {{
+            background-color: {pal.button_bg};
+            color: {pal.text_primary};
+            border: 1px solid {pal.border};
+            border-radius: 6px;
+            padding: 2px 8px;
+            min-height: 26px;
+            font-weight: 700;
+        }}
+
+        QPushButton#CompactButton:hover {{
+            background-color: {pal.card_hover};
+            border-color: {pal.border_hover};
+        }}
+
+        QPushButton#ChipCityButton {{
+            background-color: {pal.button_bg};
+            color: {pal.text_primary};
+            border: 1px solid {pal.border};
+            border-radius: 6px;
+            padding: 3px 8px;
+            min-height: 24px;
+            font-weight: 600;
+        }}
+
+        QPushButton#ChipCityButton:hover {{
+            background-color: {pal.card_hover};
+            border-color: {pal.border_hover};
+        }}
+
+        QPushButton#ChipRemoveButton {{
+            background-color: {pal.bg_secondary};
+            color: {pal.danger};
+            border: 1px solid {pal.danger};
+            border-radius: 6px;
+            padding: 0px;
+            min-width: 22px;
+            max-width: 22px;
+            min-height: 22px;
+            max-height: 22px;
+            font-weight: 700;
+        }}
+
+        QPushButton#ChipRemoveButton:hover {{
+            background-color: {pal.danger};
+            color: #FFFFFF;
         }}
 
         QPushButton#CloseButton {{
-            background-color: transparent;
+            background-color: {pal.button_bg};
             color: {pal.text_primary};
-            border: 1px solid {pal.border};
+            border: 1.5px solid {pal.border};
             border-radius: 8px;
             font-weight: 700;
             padding: 4px 10px;
+            min-height: 30px;
         }}
 
         QPushButton#CloseButton:hover {{
@@ -913,13 +1130,13 @@ class ThemeManager(QObject):
 
         QPushButton#IconCircleButton {{
             background-color: {pal.button_bg};
-            color: {pal.text_secondary};
-            border: 1px solid {pal.border};
-            border-radius: 15px;
-            min-width: 30px;
-            max-width: 30px;
-            min-height: 30px;
-            max-height: 30px;
+            color: {pal.text_primary};
+            border: 1.5px solid {pal.border};
+            border-radius: 16px;
+            min-width: 32px;
+            max-width: 32px;
+            min-height: 32px;
+            max-height: 32px;
             padding: 0px;
             font-weight: 700;
         }}
@@ -937,22 +1154,25 @@ class ThemeManager(QObject):
         }}
 
         QPushButton[segmented="true"] {{
-            background-color: transparent;
-            color: {pal.text_secondary};
-            border: none;
+            background-color: {pal.bg_secondary};
+            color: {pal.text_primary};
+            border: 1px solid transparent;
             border-radius: 7px;
             padding: 4px 10px;
+            min-height: 24px;
             font-size: 12px;
             font-weight: 600;
         }}
 
         QPushButton[segmented="true"]:hover {{
             background-color: {pal.card_hover};
+            color: {pal.text_primary};
         }}
 
         QPushButton[segmented="true"]:checked {{
             background-color: {pal.accent};
             color: {pal.accent_text};
+            border-color: {pal.accent};
         }}
 
         QComboBox {{
@@ -962,6 +1182,7 @@ class ThemeManager(QObject):
             border-radius: 8px;
             padding: 5px 10px;
             min-width: 140px;
+            min-height: 28px;
         }}
 
         QComboBox:hover {{
@@ -1090,3 +1311,223 @@ class ThemeManager(QObject):
             height: 0px;
         }}
         """
+
+
+_COMPILED_THEME_CACHE: dict[tuple[str, str], tuple[QPalette, str]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def ensure_compiled_themes() -> dict[tuple[str, str], tuple[QPalette, str]]:
+    """Pre-compile and cache all 20 (QPalette, QSS) pairs (10 themes x Day/Night)."""
+    if len(_COMPILED_THEME_CACHE) == len(THEMES) * 2:
+        return _COMPILED_THEME_CACHE
+    with _CACHE_LOCK:
+        if len(_COMPILED_THEME_CACHE) == len(THEMES) * 2:
+            return _COMPILED_THEME_CACHE
+        for theme_name, theme_def in THEMES.items():
+            for variant, pal in (("Day", theme_def.day), ("Night", theme_def.night)):
+                _COMPILED_THEME_CACHE[(theme_name, variant)] = (
+                    _construct_qpalette(pal),
+                    _construct_stylesheet(pal),
+                )
+        return _COMPILED_THEME_CACHE
+
+
+class ThemeManager(QObject):
+    """Manages 10 pre-compiled themes, Day/Night/Auto modes, batched updates & debounced DB writes."""
+
+    theme_changed = Signal(dict)  # Emits full theme payload dict on every theme/mode change
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        clock_fn: Callable[[], datetime] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._db = db
+        self._clock_fn = clock_fn or datetime.now
+        self._compiled_cache = ensure_compiled_themes()
+        self._persist_lock = threading.Lock()
+        self._pending_settings: dict[str, str] = {}
+        self._scoped_mode = False
+
+        saved_theme = self._db.get_setting("theme_name", DEFAULT_THEME_NAME) or DEFAULT_THEME_NAME
+        saved_mode = self._db.get_setting("theme_mode", DEFAULT_MODE) or DEFAULT_MODE
+
+        self._theme_name = saved_theme if saved_theme in THEMES else DEFAULT_THEME_NAME
+        self._mode = saved_mode if saved_mode in VALID_MODES else DEFAULT_MODE
+        self._active_variant = self._compute_variant()
+
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(AUTO_CHECK_INTERVAL_MS)
+        self._auto_timer.timeout.connect(self._on_auto_tick)
+        if self._mode == "Auto":
+            self._auto_timer.start()
+
+        self._persist_timer = QTimer(self)
+        self._persist_timer.setSingleShot(True)
+        self._persist_timer.setInterval(120)
+        self._persist_timer.timeout.connect(self._on_persist_timeout)
+
+    @property
+    def theme_name(self) -> str:
+        return self._theme_name
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def active_variant(self) -> str:
+        return self._active_variant
+
+    @property
+    def palette(self) -> ThemePalette:
+        theme = THEMES[self._theme_name]
+        return theme.day if self._active_variant == "Day" else theme.night
+
+    def current_payload(self) -> dict[str, Any]:
+        pal = self.palette
+        return {
+            "theme_name": self._theme_name,
+            "mode": self._mode,
+            "active_variant": self._active_variant,
+            "palette": pal,
+            **pal.to_dict(),
+        }
+
+    def _compute_variant(self) -> str:
+        if self._mode == "Auto":
+            return resolve_auto_variant(self._clock_fn())
+        return self._mode
+
+    def _queue_setting_write(self, key: str, value: str) -> None:
+        with self._persist_lock:
+            self._pending_settings[key] = value
+        self._persist_timer.start()
+
+    def _on_persist_timeout(self) -> None:
+        self.flush_pending_persistence(sync=False)
+
+    def flush_pending_persistence(self, sync: bool = False) -> None:
+        """Write debounced theme settings to SQLite on a background worker (or sync on shutdown)."""
+        if self._persist_timer.isActive():
+            self._persist_timer.stop()
+        with self._persist_lock:
+            if not self._pending_settings:
+                return
+            batch = list(self._pending_settings.items())
+            self._pending_settings.clear()
+
+        def _write_batch(items: list[tuple[str, str]]) -> None:
+            for k, v in items:
+                self._db.set_setting(k, v)
+
+        if sync:
+            _write_batch(batch)
+        else:
+            submit_task(_write_batch, batch)
+
+    def set_theme(self, theme_name: str, persist: bool = True) -> None:
+        if theme_name not in THEMES:
+            raise ValueError(f"Unknown theme: {theme_name}")
+        if theme_name == self._theme_name:
+            return
+        self._theme_name = theme_name
+        if persist:
+            self._queue_setting_write("theme_name", theme_name)
+        self._emit_change()
+
+    def set_mode(self, mode: str, persist: bool = True) -> None:
+        if mode not in VALID_MODES:
+            raise ValueError(f"Invalid theme mode: {mode}")
+        self._mode = mode
+        if mode == "Auto":
+            if not self._auto_timer.isActive():
+                self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
+
+        self._active_variant = self._compute_variant()
+        if persist:
+            self._queue_setting_write("theme_mode", mode)
+        self._emit_change()
+
+    def check_auto_schedule(self) -> bool:
+        """Re-evaluate Auto mode against current clock; emit signal if variant flipped."""
+        if self._mode != "Auto":
+            return False
+        new_variant = self._compute_variant()
+        if new_variant != self._active_variant:
+            self._active_variant = new_variant
+            self._emit_change()
+            return True
+        return False
+
+    def _on_auto_tick(self) -> None:
+        self.check_auto_schedule()
+
+    def _emit_change(self) -> None:
+        self.apply_to_app()
+        self.theme_changed.emit(self.current_payload())
+
+    def set_scoped_mode(self, enabled: bool) -> None:
+        """When True, apply_to_app skips global QApplication QSS cascade so windows style active screens lazily."""
+        self._scoped_mode = bool(enabled)
+
+    def stop(self) -> None:
+        self._auto_timer.stop()
+        self.flush_pending_persistence(sync=True)
+
+    def get_compiled(
+        self,
+        theme_name: str | None = None,
+        variant: str | None = None,
+    ) -> tuple[QPalette, str]:
+        """O(1) lookup of pre-compiled (QPalette, QSS) from startup cache."""
+        tname = theme_name or self._theme_name
+        var = variant or self._active_variant
+        pair = self._compiled_cache.get((tname, var))
+        if pair is None:
+            tdef = THEMES[tname]
+            pal = tdef.day if var == "Day" else tdef.night
+            pair = (_construct_qpalette(pal), _construct_stylesheet(pal))
+            self._compiled_cache[(tname, var)] = pair
+        return pair
+
+    def build_qpalette(self, p: ThemePalette | None = None) -> QPalette:
+        """Return cached QPalette for active theme, or construct for custom ThemePalette."""
+        if p is None or p == self.palette:
+            return QPalette(self.get_compiled()[0])
+        return _construct_qpalette(p)
+
+    def build_stylesheet(self, p: ThemePalette | None = None) -> str:
+        """Return cached QSS string for active theme, or compile for custom ThemePalette."""
+        if p is None or p == self.palette:
+            return self.get_compiled()[1]
+        return _construct_stylesheet(p)
+
+    def apply_to_app(self, app: QApplication | None = None, p: ThemePalette | None = None) -> None:
+        """Apply cached QPalette and QSS to QApplication with batched repaints on visible windows."""
+        target_app = app or QApplication.instance()
+        if not isinstance(target_app, QApplication):
+            return
+        if p is None or p == self.palette:
+            qpal, qss = self.get_compiled()
+        else:
+            qpal, qss = _construct_qpalette(p), _construct_stylesheet(p)
+
+        visible_windows = [w for w in target_app.topLevelWidgets() if w.isVisible()]
+        for w in visible_windows:
+            w.setUpdatesEnabled(False)
+        try:
+            target_app.setPalette(qpal)
+            if not self._scoped_mode and target_app.styleSheet() != qss:
+                target_app.setStyleSheet(qss)
+            for w in visible_windows:
+                w.setPalette(qpal)
+        finally:
+            for w in visible_windows:
+                w.setUpdatesEnabled(True)
+                w.update()

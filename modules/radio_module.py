@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
-from core.theme_manager import ThemePalette
+from core.theme_manager import ThemePalette, attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -606,6 +606,7 @@ class OnlineRadioModule(BaseModuleScreen):
 
         save_stream_btn = QPushButton("Save & Add")
         save_stream_btn.setObjectName("AccentButton")
+        attach_themed_icon(save_stream_btn, "save", role="accent_text")
         save_stream_btn.clicked.connect(self._on_add_custom_stream_clicked)
 
         self._custom_err_lbl = QLabel("")
@@ -672,12 +673,15 @@ class OnlineRadioModule(BaseModuleScreen):
 
         self._play_btn = QPushButton("Play")
         self._play_btn.setObjectName("AccentButton")
+        attach_themed_icon(self._play_btn, "play", role="accent_text")
         self._play_btn.clicked.connect(self.play_current)
 
         self._pause_btn = QPushButton("Pause")
+        attach_themed_icon(self._pause_btn, "pause")
         self._pause_btn.clicked.connect(self.pause_playback)
 
         self._stop_btn = QPushButton("Stop")
+        attach_themed_icon(self._stop_btn, "stop")
         self._stop_btn.clicked.connect(self.stop_playback)
 
         self._mute_btn = QPushButton("Mute")
@@ -715,6 +719,7 @@ class OnlineRadioModule(BaseModuleScreen):
 
     def create_action_controls(self) -> list[QWidget]:
         refresh_btn = QPushButton("Refresh Stations")
+        attach_themed_icon(refresh_btn, "refresh")
         refresh_btn.clicked.connect(self.refresh_stations)
         return [refresh_btn]
 

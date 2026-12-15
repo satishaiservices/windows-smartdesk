@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.paths import get_icons_dir
-from core.theme_manager import ThemePalette
+from core.theme_manager import ThemePalette, _construct_qpalette, _construct_stylesheet
 
 
 ICONS_DIR = get_icons_dir()
@@ -36,6 +36,8 @@ class AboutDialog(QDialog):
         if parent_icon.exists():
             self.setWindowIcon(QIcon(str(parent_icon)))
 
+        self.setPalette(_construct_qpalette(palette))
+        self.setStyleSheet(_construct_stylesheet(palette))
         self._build_ui(palette)
 
     def _build_ui(self, pal: ThemePalette) -> None:
