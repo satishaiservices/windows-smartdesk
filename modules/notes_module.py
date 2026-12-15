@@ -14,7 +14,7 @@ import docx
 from docx.shared import Inches
 import pymupdf
 import requests
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTextEdit,
@@ -47,7 +48,7 @@ from core.security import (
     is_encrypted_note,
     sanitize_file_path,
 )
-from core.theme_manager import attach_themed_icon
+from core.theme_manager import DEFAULT_THEME_NAME, THEMES, ThemePalette, attach_themed_icon, recolor_widget_icons
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -422,7 +423,7 @@ def pull_notes_remote(
 
 
 class _ChecklistRowWidget(QWidget):
-    """Interactive checklist row supporting check toggle, inline edit, and delete."""
+    """Interactive checklist row supporting check toggle, responsive inline edit, and delete."""
 
     def __init__(
         self,
@@ -434,6 +435,7 @@ class _ChecklistRowWidget(QWidget):
         on_edit: Any,
         on_delete: Any,
         on_select: Any,
+        palette: ThemePalette | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -441,52 +443,137 @@ class _ChecklistRowWidget(QWidget):
         self._on_edit = on_edit
         self._on_select = on_select
         self._orig_text = text
+        self._palette = palette or THEMES[DEFAULT_THEME_NAME].day
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 3, 6, 3)
-        layout.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 3, 4, 3)
+        outer.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack)
+
+        # Page 0: View mode with checkbox, priority badge, label, Edit button, Delete button
+        view_page = QWidget()
+        view_l = QHBoxLayout(view_page)
+        view_l.setContentsMargins(4, 2, 4, 2)
+        view_l.setSpacing(8)
 
         self.checkbox = QCheckBox()
         self.checkbox.setChecked(done)
         self.checkbox.toggled.connect(lambda checked: on_toggle(self._index, checked))
-        layout.addWidget(self.checkbox)
+        view_l.addWidget(self.checkbox)
 
         self.prio_lbl = QLabel(f"[{priority}]")
         self.prio_lbl.setObjectName("MutedLabel")
-        layout.addWidget(self.prio_lbl)
+        view_l.addWidget(self.prio_lbl)
 
-        self.stack = QStackedWidget()
         self.text_lbl = QLabel(text)
-        font = QFont(self.text_lbl.font())
-        font.setStrikeOut(done)
-        self.text_lbl.setFont(font)
+        lbl_font = QFont("Segoe UI")
+        lbl_font.setPointSizeF(10.5)
+        lbl_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        lbl_font.setStrikeOut(done)
+        self.text_lbl.setFont(lbl_font)
         self.text_lbl.setWordWrap(False)
-
-        self.inline_edit = QLineEdit(text)
-        self.inline_edit.returnPressed.connect(self.commit_inline_edit)
-        self.inline_edit.editingFinished.connect(self.commit_inline_edit)
-
-        self.stack.addWidget(self.text_lbl)
-        self.stack.addWidget(self.inline_edit)
-        self.stack.setCurrentIndex(0)
-        layout.addWidget(self.stack, 1)
+        self.text_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        view_l.addWidget(self.text_lbl, 1)
 
         self.edit_btn = QPushButton("Edit")
-        self.edit_btn.setObjectName("CompactButton")
+        self.edit_btn.setObjectName("ChecklistRowEditBtn")
+        self.edit_btn.setMinimumWidth(68)
+        self.edit_btn.setFixedHeight(28)
         self.edit_btn.setToolTip("Edit checklist item inline")
         self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        attach_themed_icon(self.edit_btn, "edit", size=14)
+        attach_themed_icon(self.edit_btn, "edit", size=14, palette=self._palette)
         self.edit_btn.clicked.connect(self.begin_inline_edit)
-        layout.addWidget(self.edit_btn)
+        view_l.addWidget(self.edit_btn)
 
         self.del_btn = QPushButton("Delete")
         self.del_btn.setObjectName("DangerButton")
         self.del_btn.setProperty("danger", True)
+        self.del_btn.setMinimumWidth(78)
+        self.del_btn.setFixedHeight(28)
         self.del_btn.setToolTip("Delete checklist item")
         self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        attach_themed_icon(self.del_btn, "delete", role="danger", size=14)
+        attach_themed_icon(self.del_btn, "delete", role="danger", size=14, palette=self._palette)
         self.del_btn.clicked.connect(lambda _c=False: on_delete(self._index))
-        layout.addWidget(self.del_btn)
+        view_l.addWidget(self.del_btn)
+
+        # Page 1: Responsive full-width inline editor + Save / Cancel
+        edit_page = QWidget()
+        edit_l = QHBoxLayout(edit_page)
+        edit_l.setContentsMargins(4, 2, 4, 2)
+        edit_l.setSpacing(6)
+
+        self.inline_edit = QLineEdit(text)
+        self.inline_edit.setObjectName("ChecklistInlineEdit")
+        self.inline_edit.setMinimumHeight(32)
+        self.inline_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        edit_font = QFont("Segoe UI")
+        edit_font.setPointSizeF(10.5)
+        edit_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        self.inline_edit.setFont(edit_font)
+        self.inline_edit.returnPressed.connect(self.commit_inline_edit)
+        self.inline_edit.installEventFilter(self)
+        edit_l.addWidget(self.inline_edit, 1)
+
+        self.save_edit_btn = QPushButton("Save")
+        self.save_edit_btn.setObjectName("AccentButton")
+        self.save_edit_btn.setMinimumWidth(68)
+        self.save_edit_btn.setFixedHeight(30)
+        self.save_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.save_edit_btn, "save", role="accent_text", size=14, palette=self._palette)
+        self.save_edit_btn.clicked.connect(self.commit_inline_edit)
+        edit_l.addWidget(self.save_edit_btn)
+
+        self.cancel_edit_btn = QPushButton("Cancel")
+        self.cancel_edit_btn.setObjectName("ChecklistCancelEditBtn")
+        self.cancel_edit_btn.setMinimumWidth(72)
+        self.cancel_edit_btn.setFixedHeight(30)
+        self.cancel_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self.cancel_edit_btn, "close", size=14, palette=self._palette)
+        self.cancel_edit_btn.clicked.connect(self.cancel_inline_edit)
+        edit_l.addWidget(self.cancel_edit_btn)
+
+        self.stack.addWidget(view_page)
+        self.stack.addWidget(edit_page)
+        self.stack.setCurrentIndex(0)
+        self.apply_theme(self._palette)
+
+    def apply_theme(self, pal: ThemePalette) -> None:
+        self._palette = pal
+        self.edit_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {pal.button_bg}; color: {pal.text_primary}; "
+            f"border: 1px solid {pal.border}; border-radius: 6px; padding: 4px 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {pal.card_hover}; border-color: {pal.border_hover}; }}"
+        )
+        self.del_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {pal.button_bg}; color: {pal.danger}; "
+            f"border: 1.5px solid {pal.danger}; border-radius: 6px; padding: 4px 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {pal.danger}; color: #FFFFFF; border-color: {pal.danger}; }}"
+        )
+        self.inline_edit.setStyleSheet(
+            f"QLineEdit {{ background-color: {pal.input_bg}; color: {pal.text_primary}; "
+            f"border: 1.5px solid {pal.accent}; border-radius: 6px; padding: 4px 8px; "
+            f'font-family: "Segoe UI", sans-serif; font-size: 10.5pt; }}'
+        )
+        self.save_edit_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {pal.accent}; color: {pal.accent_text}; "
+            f"border: 1px solid {pal.accent}; border-radius: 6px; padding: 4px 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {pal.accent_hover}; border-color: {pal.accent_hover}; }}"
+        )
+        self.cancel_edit_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {pal.button_bg}; color: {pal.text_primary}; "
+            f"border: 1px solid {pal.border}; border-radius: 6px; padding: 4px 10px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {pal.card_hover}; border-color: {pal.border_hover}; }}"
+        )
+        recolor_widget_icons(self, pal)
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if obj is self.inline_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel_inline_edit()
+                return True
+        return super().eventFilter(obj, event)
 
     def begin_inline_edit(self) -> None:
         self._on_select(self._index)
@@ -494,6 +581,10 @@ class _ChecklistRowWidget(QWidget):
         self.stack.setCurrentIndex(1)
         self.inline_edit.setFocus()
         self.inline_edit.selectAll()
+
+    def cancel_inline_edit(self) -> None:
+        self.inline_edit.setText(self._orig_text)
+        self.stack.setCurrentIndex(0)
 
     def commit_inline_edit(self) -> None:
         if self.stack.currentIndex() != 1:
@@ -533,6 +624,7 @@ class NotesChecklistsModule(BaseModuleScreen):
         self._is_syncing = False
         self._locked_ciphertext: str | None = None
         self._pending_pull_notes: list[dict[str, Any]] | None = None
+        self._last_palette: ThemePalette = THEMES[DEFAULT_THEME_NAME].day
 
         # 200ms debounced auto-save
         self._autosave_timer = QTimer(self)
@@ -792,6 +884,14 @@ class NotesChecklistsModule(BaseModuleScreen):
         splitter.setSizes([240, 680])
         root.addWidget(splitter, 1)
 
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._last_palette = palette
+        super().apply_theme(palette)
+        for i in range(self._checklist_widget.count()):
+            w = self._checklist_widget.itemWidget(self._checklist_widget.item(i))
+            if isinstance(w, _ChecklistRowWidget):
+                w.apply_theme(palette)
+
     def _select_ink_tool(self, tool: str) -> None:
         for name, btn in self._ink_tool_buttons.items():
             btn.setChecked(name == tool)
@@ -860,8 +960,10 @@ class NotesChecklistsModule(BaseModuleScreen):
                 on_edit=self.edit_checklist_item,
                 on_delete=self.delete_checklist_item,
                 on_select=lambda i: self._checklist_widget.setCurrentRow(i),
+                palette=self._last_palette,
             )
-            item.setSizeHint(row_w.sizeHint())
+            sh = row_w.sizeHint()
+            item.setSizeHint(QSize(sh.width(), max(46, sh.height())))
             self._checklist_widget.addItem(item)
             self._checklist_widget.setItemWidget(item, row_w)
         self._checklist_widget.blockSignals(False)

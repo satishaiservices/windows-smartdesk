@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import ssl
 import urllib.parse
 import urllib.request
@@ -10,10 +11,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 import certifi
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
-from core.theme_manager import attach_themed_icon
+from core.theme_manager import DEFAULT_THEME_NAME, THEMES, ThemePalette, attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -41,6 +43,67 @@ def format_forecast_weekday(date_str: str, index: int = 0) -> str:
         return f"{dt.strftime('%a, %b')} {dt.day}"
     except ValueError:
         return str(date_str)
+
+
+def estimate_dew_point_c(temp_c: float | None, humidity_pct: float | None) -> float | None:
+    """Approximate dew point (°C) using the Magnus-Tetens formula."""
+    if temp_c is None or humidity_pct is None or float(humidity_pct) <= 0:
+        return None
+    t = float(temp_c)
+    rh = max(1.0, min(100.0, float(humidity_pct)))
+    a, b = 17.625, 243.04
+    gamma = math.log(rh / 100.0) + (a * t) / (b + t)
+    return (b * gamma) / (a - gamma)
+
+
+def uv_severity_label(uv: float) -> str:
+    if uv < 3.0:
+        return "Low"
+    if uv < 6.0:
+        return "Moderate"
+    if uv < 8.0:
+        return "High"
+    if uv < 11.0:
+        return "Very High"
+    return "Extreme"
+
+
+def format_last_updated_label(iso_str: str | None) -> str:
+    """Format an ISO timestamp into 'Last updated: HH:MM AM/PM' local time."""
+    if not iso_str:
+        dt = datetime.now()
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+            dt = parsed.astimezone() if parsed.tzinfo is not None else parsed
+        except ValueError:
+            dt = datetime.now()
+    hour12 = dt.strftime("%I:%M %p").lstrip("0")
+    return f"Last updated: {hour12}"
+
+
+def format_sun_time(iso_str: str | None, fallback: str = "--") -> str:
+    if not iso_str:
+        return fallback
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        return dt.strftime("%I:%M %p").lstrip("0")
+    except ValueError:
+        return str(iso_str)[-5:] or fallback
+
+
+def compute_sun_progress(sunrise_iso: str, sunset_iso: str, now_dt: datetime | None = None) -> float:
+    """Return normalized [0.0..1.0] progress of sun between sunrise and sunset."""
+    try:
+        sr = datetime.fromisoformat(sunrise_iso.replace("Z", "+00:00")).replace(tzinfo=None)
+        ss = datetime.fromisoformat(sunset_iso.replace("Z", "+00:00")).replace(tzinfo=None)
+        cur = (now_dt or datetime.now()).replace(tzinfo=None)
+        span = (ss - sr).total_seconds()
+        if span <= 0:
+            return 0.5
+        return max(0.0, min(1.0, (cur - sr).total_seconds() / span))
+    except Exception:  # noqa: BLE001
+        return 0.5
 
 
 def wmo_code_info(code: int, is_day: bool = True) -> tuple[str, str]:
@@ -197,6 +260,229 @@ class TempRangeBar(QWidget):
         p.drawRoundedRect(x0, 3, max(8, x1 - x0), h - 6, 4, 4)
 
 
+class WindCompassGauge(QWidget):
+    """Painted circular compass rose with directional wind arrow."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._deg = 0.0
+        self._accent = QColor("#5C3A21")
+        self._text = QColor("#2B1B10")
+        self._ring = QColor("#C8B7A6")
+        self.setFixedSize(64, 64)
+
+    def set_value(self, deg: float) -> None:
+        self._deg = float(deg) % 360.0
+        self.update()
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        self._accent = QColor(pal.accent)
+        self._text = QColor(pal.text_primary)
+        self._ring = QColor(pal.border_hover)
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        r = min(self.width(), self.height()) * 0.40
+
+        p.setPen(QPen(self._ring, 1.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+        p.setPen(self._text)
+        f = p.font()
+        f.setPointSize(7)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(cx - 8, cy - r - 3, 16, 12), Qt.AlignmentFlag.AlignCenter, "N")
+
+        rad = math.radians(self._deg - 90.0)
+        tip = QPointF(cx + math.cos(rad) * (r * 0.78), cy + math.sin(rad) * (r * 0.78))
+        tail = QPointF(cx - math.cos(rad) * (r * 0.55), cy - math.sin(rad) * (r * 0.55))
+        p.setPen(QPen(self._accent, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(tail, tip)
+        p.setBrush(self._accent)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(tip, 3.2, 3.2)
+
+
+class MetricBarGauge(QWidget):
+    """Horizontal visual fill bar supporting solid fill or UV spectrum gradient."""
+
+    def __init__(self, gradient_uv: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fraction = 0.0
+        self._gradient_uv = gradient_uv
+        self._fill = QColor("#0B72B9")
+        self._track = QColor(128, 128, 128, 55)
+        self.setFixedHeight(14)
+
+    def set_fraction(self, frac: float, color_hex: str | None = None) -> None:
+        self._fraction = max(0.0, min(1.0, float(frac)))
+        if color_hex:
+            self._fill = QColor(color_hex)
+        self.update()
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        if not self._gradient_uv:
+            self._fill = QColor(pal.accent)
+        self._track = QColor(pal.bg_secondary)
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._track)
+        p.drawRoundedRect(0, 3, w, h - 6, 4, 4)
+
+        if self._gradient_uv:
+            grad = QLinearGradient(0, 0, w, 0)
+            grad.setColorAt(0.0, QColor("#2FB344"))
+            grad.setColorAt(0.35, QColor("#F59F00"))
+            grad.setColorAt(0.65, QColor("#F76707"))
+            grad.setColorAt(0.85, QColor("#E03131"))
+            grad.setColorAt(1.0, QColor("#9C36B5"))
+            p.setBrush(grad)
+            p.drawRoundedRect(0, 3, w, h - 6, 4, 4)
+            marker_x = max(5, min(w - 5, int(self._fraction * w)))
+            p.setBrush(QColor("#FFFFFF"))
+            p.setPen(QPen(QColor("#1A1A1A"), 1.5))
+            p.drawEllipse(QPointF(marker_x, h / 2.0), 5.0, 5.0)
+        else:
+            p.setBrush(self._fill)
+            fill_w = int(self._fraction * w)
+            if fill_w > 0:
+                p.drawRoundedRect(0, 3, max(8, fill_w), h - 6, 4, 4)
+
+
+class BarometerArcGauge(QWidget):
+    """Semicircular barometer dial displaying atmospheric pressure in 960..1050 hPa."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pressure = 1013.0
+        self._accent = QColor("#5C3A21")
+        self._track = QColor("#C8B7A6")
+        self.setFixedSize(78, 48)
+
+    def set_pressure(self, hpa: float) -> None:
+        self._pressure = float(hpa)
+        self.update()
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        self._accent = QColor(pal.accent)
+        self._track = QColor(pal.border_hover)
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(8, 6, self.width() - 16, (self.height() - 10) * 2.0)
+        p.setPen(QPen(self._track, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(rect, 0, 180 * 16)
+
+        frac = max(0.0, min(1.0, (self._pressure - 960.0) / 90.0))
+        p.setPen(QPen(self._accent, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(rect, 180 * 16, int(-frac * 180.0 * 16))
+
+        cx, cy = self.width() / 2.0, self.height() - 6.0
+        ang = math.radians(180.0 - frac * 180.0)
+        r = (self.width() - 22) / 2.0
+        tip = QPointF(cx + math.cos(ang) * r, cy - math.sin(ang) * r)
+        p.setPen(QPen(self._accent, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy), tip)
+
+
+class SunPathArcGauge(QWidget):
+    """Solar path arc diagram plotting current sun dot between sunrise and sunset."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._progress = 0.5
+        self._arc_color = QColor("#F59F00")
+        self._horizon = QColor("#B0A090")
+        self.setFixedHeight(52)
+
+    def set_progress(self, progress: float) -> None:
+        self._progress = max(0.0, min(1.0, float(progress)))
+        self.update()
+
+    def set_theme_colors(self, pal: ThemePalette) -> None:
+        self._arc_color = QColor(pal.warning)
+        self._horizon = QColor(pal.border_hover)
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        base_y = h - 10.0
+        p.setPen(QPen(self._horizon, 1.4, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(8, base_y), QPointF(w - 8, base_y))
+
+        arc_rect = QRectF(14.0, 8.0, max(20.0, w - 28.0), max(20.0, (base_y - 8.0) * 2.0))
+        p.setPen(QPen(self._arc_color, 2.2))
+        p.drawArc(arc_rect, 0, 180 * 16)
+
+        cx = w / 2.0
+        rx = arc_rect.width() / 2.0
+        ry = arc_rect.height() / 2.0
+        ang = math.radians(180.0 * (1.0 - self._progress))
+        sun_x = cx + math.cos(ang) * rx
+        sun_y = base_y - math.sin(ang) * ry
+        p.setPen(QPen(QColor("#FFF3BF"), 1.5))
+        p.setBrush(QColor("#FFD43B"))
+        p.drawEllipse(QPointF(sun_x, sun_y), 5.5, 5.5)
+
+
+class WeatherMetricCard(QFrame):
+    """Dedicated interactive weather detail card with title, gauge, big readout & status."""
+
+    def __init__(self, title: str, gauge: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PanelSurface")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(124)
+        self._gauge = gauge
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setObjectName("SecondaryLabel")
+        hdr.addWidget(self.title_lbl)
+        hdr.addStretch(1)
+        layout.addLayout(hdr)
+
+        mid = QHBoxLayout()
+        mid.setSpacing(10)
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        self.value_lbl = QLabel("--")
+        self.value_lbl.setStyleSheet("font-size: 20px; font-weight: 800;")
+        self.sub_lbl = QLabel("--")
+        self.sub_lbl.setObjectName("MutedLabel")
+        self.sub_lbl.setWordWrap(True)
+        text_col.addWidget(self.value_lbl)
+        text_col.addWidget(self.sub_lbl)
+        mid.addLayout(text_col, 1)
+        if not isinstance(gauge, (MetricBarGauge, SunPathArcGauge)):
+            mid.addWidget(gauge, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addLayout(mid)
+        if isinstance(gauge, (MetricBarGauge, SunPathArcGauge)):
+            layout.addWidget(gauge)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        if hasattr(self._gauge, "set_theme_colors"):
+            self._gauge.set_theme_colors(palette)
+
+
 class OpenMeteoClient:
     """Keyless Open-Meteo Geocoding + Forecast client using certifi HTTPS verification."""
 
@@ -223,11 +509,11 @@ class OpenMeteoClient:
                     "longitude": lon,
                     "current": (
                         "temperature_2m,relative_humidity_2m,apparent_temperature,"
-                        "pressure_msl,wind_speed_10m,wind_direction_10m,"
-                        "uv_index,weather_code,is_day"
+                        "dew_point_2m,pressure_msl,wind_speed_10m,wind_direction_10m,"
+                        "wind_gusts_10m,uv_index,visibility,weather_code,is_day"
                     ),
-                    "hourly": "temperature_2m,weather_code,uv_index",
-                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,uv_index_max",
+                    "hourly": "temperature_2m,weather_code,uv_index,visibility,dew_point_2m",
+                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,uv_index_max,sunrise,sunset",
                     "timezone": "auto",
                     "forecast_days": 7,
                 }
@@ -249,6 +535,28 @@ class OpenMeteoClient:
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "source": "Live",
         }
+
+    def detect_location_by_ip(self) -> dict[str, Any]:
+        """Detect approximate coordinates and city via HTTPS IP geolocation with failover."""
+        endpoints = (
+            ("https://ipapi.co/json/", "city", "country_name", "latitude", "longitude"),
+            ("https://ipwho.is/", "city", "country", "latitude", "longitude"),
+        )
+        last_err: Exception | None = None
+        for raw_url, city_k, country_k, lat_k, lon_k in endpoints:
+            try:
+                url = enforce_https_url(raw_url)
+                req = urllib.request.Request(url, headers={"User-Agent": "SmartDesk-Weather/1.0"})
+                with self._opener(req, context=self._ssl_ctx, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                lat = float(data[lat_k])
+                lon = float(data[lon_k])
+                city = str(data.get(city_k) or "Current Location")
+                country = str(data.get(country_k) or "")
+                return {"name": city, "country": country, "latitude": lat, "longitude": lon}
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+        raise RuntimeError(f"IP geolocation failed: {last_err}")
 
 
 class WeatherAppModule(BaseModuleScreen):
@@ -317,6 +625,11 @@ class WeatherAppModule(BaseModuleScreen):
         attach_themed_icon(search_btn, "search", role="accent_text")
         search_btn.clicked.connect(self._search_and_select_first)
 
+        self._my_loc_btn = QPushButton("My Location")
+        self._my_loc_btn.setObjectName("WeatherMyLocationBtn")
+        self._my_loc_btn.setToolTip("Detect approximate city via IP geolocation")
+        self._my_loc_btn.clicked.connect(self.detect_my_location)
+
         save_city_btn = QPushButton("+ Save City")
         save_city_btn.setObjectName("WeatherSaveCityBtn")
         attach_themed_icon(save_city_btn, "save")
@@ -324,6 +637,7 @@ class WeatherAppModule(BaseModuleScreen):
 
         search_row.addWidget(self._search_input, 1)
         search_row.addWidget(search_btn)
+        search_row.addWidget(self._my_loc_btn)
         search_row.addWidget(save_city_btn)
         root.addLayout(search_row)
 
@@ -348,6 +662,15 @@ class WeatherAppModule(BaseModuleScreen):
         saved_scroll.setWidget(self._saved_strip_widget)
         root.addWidget(saved_scroll)
 
+        # Scrollable weather content body: Hero + 24h Hourly + 7-Day + 3x2 Detail Metric Cards
+        body_scroll = QScrollArea()
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body_widget = QWidget()
+        body_layout = QVBoxLayout(body_widget)
+        body_layout.setContentsMargins(0, 0, 4, 0)
+        body_layout.setSpacing(12)
+
         # Current Weather Hero Card
         hero = QFrame()
         hero.setObjectName("PanelSurface")
@@ -367,9 +690,12 @@ class WeatherAppModule(BaseModuleScreen):
         self._temp_lbl.setStyleSheet("font-size: 38px; font-weight: 800;")
         self._cond_lbl = QLabel("Loading...")
         self._cond_lbl.setObjectName("MutedLabel")
+        self._last_updated_lbl = QLabel("Last updated: --")
+        self._last_updated_lbl.setObjectName("MutedLabel")
         left_info.addWidget(self._city_lbl)
         left_info.addWidget(self._temp_lbl)
         left_info.addWidget(self._cond_lbl)
+        left_info.addWidget(self._last_updated_lbl)
         hero_layout.addLayout(left_info, 1)
 
         metrics_col = QVBoxLayout()
@@ -382,7 +708,7 @@ class WeatherAppModule(BaseModuleScreen):
             lbl.setStyleSheet("font-size: 13px; font-weight: 600;")
             metrics_col.addWidget(lbl)
         hero_layout.addLayout(metrics_col)
-        root.addWidget(hero)
+        body_layout.addWidget(hero)
 
         # 24-Hour Scrollable Hourly Forecast
         hourly_card = QFrame()
@@ -405,7 +731,7 @@ class WeatherAppModule(BaseModuleScreen):
         self._hourly_layout.setSpacing(10)
         hourly_scroll.setWidget(self._hourly_container)
         hourly_card_layout.addWidget(hourly_scroll)
-        root.addWidget(hourly_card)
+        body_layout.addWidget(hourly_card)
 
         # 7-Day Forecast with min/max bars
         daily_card = QFrame()
@@ -421,7 +747,40 @@ class WeatherAppModule(BaseModuleScreen):
         self._daily_rows_layout = QVBoxLayout()
         self._daily_rows_layout.setSpacing(6)
         daily_card_layout.addLayout(self._daily_rows_layout)
-        root.addWidget(daily_card, 1)
+        body_layout.addWidget(daily_card)
+
+        # 3x2 Responsive Grid of 6 Dedicated Interactive Detail Metric Cards
+        details_grid = QGridLayout()
+        details_grid.setHorizontalSpacing(12)
+        details_grid.setVerticalSpacing(12)
+
+        self._wind_gauge = WindCompassGauge()
+        self._humidity_gauge = MetricBarGauge(gradient_uv=False)
+        self._uv_gauge = MetricBarGauge(gradient_uv=True)
+        self._pressure_gauge = BarometerArcGauge()
+        self._visibility_gauge = MetricBarGauge(gradient_uv=False)
+        self._sun_gauge = SunPathArcGauge()
+
+        self._card_wind = WeatherMetricCard("Wind", self._wind_gauge)
+        self._card_humidity = WeatherMetricCard("Humidity", self._humidity_gauge)
+        self._card_uv = WeatherMetricCard("UV Index", self._uv_gauge)
+        self._card_pressure = WeatherMetricCard("Pressure", self._pressure_gauge)
+        self._card_visibility = WeatherMetricCard("Visibility", self._visibility_gauge)
+        self._card_sun = WeatherMetricCard("Sun Path", self._sun_gauge)
+        self._metric_cards = [
+            self._card_wind,
+            self._card_humidity,
+            self._card_uv,
+            self._card_pressure,
+            self._card_visibility,
+            self._card_sun,
+        ]
+        for idx, card in enumerate(self._metric_cards):
+            details_grid.addWidget(card, idx // 3, idx % 3)
+
+        body_layout.addLayout(details_grid)
+        body_scroll.setWidget(body_widget)
+        root.addWidget(body_scroll, 1)
 
     def toggle_unit(self) -> None:
         self._unit = "F" if self._unit == "C" else "C"
@@ -548,7 +907,36 @@ class WeatherAppModule(BaseModuleScreen):
             "latitude": lat,
             "longitude": lon,
         }
+        self._city_lbl.setText(f"{name}, {country}".strip(", "))
         self._load_cached_then_refresh()
+
+    def detect_my_location(self) -> None:
+        """Detect local coordinates via HTTPS IP geolocation and fetch weather."""
+        self._my_loc_btn.setEnabled(False)
+        self._cond_lbl.setText("Detecting your location...")
+
+        def _detect() -> dict[str, Any]:
+            return self.client.detect_location_by_ip()
+
+        def _done(loc: dict[str, Any]) -> None:
+            self._my_loc_btn.setEnabled(True)
+            self.select_city(
+                str(loc["name"]),
+                float(loc["latitude"]),
+                float(loc["longitude"]),
+                str(loc.get("country", "")),
+            )
+
+        def _err(_msg: str) -> None:
+            self._my_loc_btn.setEnabled(True)
+            self._cond_lbl.setText("Unable to detect location automatically")
+
+        submit_task(_detect, on_success=_done, on_error=_err)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        super().apply_theme(palette)
+        for card in self._metric_cards:
+            card.apply_theme(palette)
 
     def save_current_city(self) -> None:
         c = self._active_city
@@ -656,11 +1044,63 @@ class WeatherAppModule(BaseModuleScreen):
         self._hero_icon.set_condition(icon_kind)
         self._temp_lbl.setText(format_temp(temp_c, self._unit))
         self._cond_lbl.setText(f"{desc}   •   Source: {data.get('source', 'Live')}")
+        self._last_updated_lbl.setText(format_last_updated_label(data.get("fetched_at")))
         self._feels_lbl.setText(f"Feels like: {format_temp(feels_c, self._unit)}")
         self._humidity_lbl.setText(f"Humidity: {humidity}%")
         compass = wind_direction_compass(float(wind_dir)) if wind_dir is not None else ""
         self._wind_lbl.setText(f"Wind: {wind_spd} km/h {compass}".strip())
         self._uv_pressure_lbl.setText(f"UV Index: {uv}   •   Pressure: {pressure} hPa")
+
+        # Update 6 dedicated metric cards
+        gusts = cur.get("wind_gusts_10m")
+        self._card_wind.value_lbl.setText(f"{wind_spd} km/h" if wind_spd != "--" else "--")
+        gust_txt = f" • Gusts {gusts} km/h" if gusts is not None else ""
+        self._card_wind.sub_lbl.setText(f"Direction: {compass or '--'}{gust_txt}")
+        if wind_dir is not None:
+            self._wind_gauge.set_value(float(wind_dir))
+
+        rh_val = float(humidity) if isinstance(humidity, (int, float)) else 0.0
+        dew_c = cur.get("dew_point_2m")
+        if dew_c is None:
+            dew_c = estimate_dew_point_c(temp_c, rh_val if isinstance(humidity, (int, float)) else None)
+        self._card_humidity.value_lbl.setText(f"{humidity}%")
+        self._card_humidity.sub_lbl.setText(
+            f"Dew point: {format_temp(dew_c, self._unit)}" if dew_c is not None else "Moisture level"
+        )
+        self._humidity_gauge.set_fraction(rh_val / 100.0)
+
+        uv_val = float(uv) if isinstance(uv, (int, float)) else 0.0
+        uv_sev = uv_severity_label(uv_val) if isinstance(uv, (int, float)) else "--"
+        self._card_uv.value_lbl.setText(f"{uv}")
+        self._card_uv.sub_lbl.setText(f"Severity: {uv_sev}")
+        self._uv_gauge.set_fraction(min(1.0, uv_val / 11.0))
+
+        press_val = float(pressure) if isinstance(pressure, (int, float)) else 1013.0
+        p_status = "High" if press_val > 1018 else ("Low" if press_val < 1006 else "Normal")
+        self._card_pressure.value_lbl.setText(f"{pressure} hPa" if pressure != "--" else "--")
+        self._card_pressure.sub_lbl.setText(f"{p_status} ({round(press_val)} mb)" if pressure != "--" else "--")
+        self._pressure_gauge.set_pressure(press_val)
+
+        raw_vis = cur.get("visibility")
+        if raw_vis is None and hourly.get("visibility"):
+            raw_vis = hourly["visibility"][0]
+        vis_km = (float(raw_vis) / 1000.0) if isinstance(raw_vis, (int, float)) else 10.0
+        vis_status = (
+            "Crystal Clear" if vis_km >= 16 else ("Good" if vis_km >= 8 else ("Hazy" if vis_km >= 3 else "Low / Fog"))
+        )
+        self._card_visibility.value_lbl.setText(f"{vis_km:.1f} km")
+        self._card_visibility.sub_lbl.setText(f"Condition: {vis_status}")
+        self._visibility_gauge.set_fraction(min(1.0, vis_km / 24.0))
+
+        sr_list = daily.get("sunrise") or []
+        ss_list = daily.get("sunset") or []
+        sr_iso = str(sr_list[0]) if sr_list else ""
+        ss_iso = str(ss_list[0]) if ss_list else ""
+        sr_txt = format_sun_time(sr_iso, "06:15 AM")
+        ss_txt = format_sun_time(ss_iso, "06:15 PM")
+        self._card_sun.value_lbl.setText(f"{sr_txt} → {ss_txt}")
+        self._card_sun.sub_lbl.setText("Sunrise to Sunset path")
+        self._sun_gauge.set_progress(compute_sun_progress(sr_iso, ss_iso) if sr_iso and ss_iso else 0.5)
 
         # 24-Hour Hourly cards
         while self._hourly_layout.count() > 0:

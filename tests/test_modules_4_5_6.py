@@ -37,6 +37,8 @@ from modules.weather_module import (
     WeatherAppModule,
     c_to_f,
     format_forecast_weekday,
+    format_last_updated_label,
+    uv_severity_label,
     wind_direction_compass,
     wmo_code_info,
 )
@@ -464,6 +466,185 @@ def test_notes_checklist_edit_delete_search_and_remote_pull(qapp, tmp_path: Path
         QThreadPool.globalInstance().waitForDone(3000)
         qapp.processEvents()
         assert any(r["title"] == "Pulled Cloud Note" for r in db.query_all("SELECT title FROM notes"))
+    finally:
+        notes.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_ebook_fonts_grouped_swatches_hidpi_and_undo(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    _ = qapp
+    txt_file = tmp_path / "story.txt"
+    txt_file.write_text("\n\n".join(f"Paragraph {i}: Reading typography sample." for i in range(45)), encoding="utf-8")
+
+    pdf_6p = tmp_path / "six_pages.pdf"
+    doc = pymupdf.open()
+    for i in range(6):
+        page = doc.new_page(width=400, height=500)
+        page.insert_text((72, 100), f"HiDPI Page {i + 1}")
+    doc.save(str(pdf_6p))
+    doc.close()
+
+    db = DatabaseManager(tmp_path / "ebook_ui.db")
+    ebook = EbookReaderModule(db)
+    try:
+        # UI font check
+        assert "Segoe UI" in ebook.font().family()
+        assert abs(ebook.font().pointSizeF() - 10.5) < 0.2
+
+        # Grouped swatches (5 highlight + 5 ink) & non-clipped icon Undo buttons
+        assert len(ebook._hl_swatch_buttons) == 5
+        assert len(ebook._ink_swatch_buttons) == 5
+        assert not ebook._undo_hl_btn.icon().isNull()
+        assert not ebook._undo_ann_btn.icon().isNull()
+        assert ebook._undo_hl_btn.text() == "Undo Highlight"
+        assert ebook._undo_ann_btn.text() == "Undo Markup"
+
+        ebook._select_highlight_swatch(2, "#80DEEA")
+        assert ebook._canvas._tool == "Highlight"
+        assert ebook._canvas._highlight_color == "#80DEEA"
+
+        ebook._select_ink_swatch(1, "#DC2626")
+        assert ebook._canvas._tool == "Pen"
+        assert ebook._canvas._ink_color == "#DC2626"
+
+        # Working font size control on reflowable text document (range 12..34px)
+        ebook.load_file(txt_file)
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        ebook.set_font_size(28)
+        assert ebook._font_size == 28
+        assert ebook._font_size_lbl.text() == "28px"
+        ebook.set_font_size(10)
+        assert ebook._font_size == 12
+
+        # 2.5x HiDPI supersampling & page -2 .. page +2 pre-caching
+        ebook.load_file(pdf_6p)
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        ebook.go_to_page(3)
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        assert ebook._canvas._pixmap is not None
+        assert ebook._canvas._pixmap.devicePixelRatio() >= 2.0
+        cached_pages = {k[0] for k in ebook._page_cache}
+        assert {1, 2, 3, 4, 5}.issubset(cached_pages)
+    finally:
+        ebook.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_weather_metric_cards_last_updated_and_my_location(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    _ = qapp
+    assert format_last_updated_label("2026-12-15T10:30:00+00:00").startswith("Last updated:")
+    assert uv_severity_label(1.5) == "Low"
+    assert uv_severity_label(6.5) == "High"
+
+    def _fake_open(req, context=None, timeout=6):  # noqa: ANN001
+        _ = (context, timeout)
+        if "ipapi.co" in req.full_url or "ipwho.is" in req.full_url:
+            return _DummyHTTPResp(
+                {"city": "Pune", "country_name": "India", "latitude": 18.5204, "longitude": 73.8567}
+            )
+        return _DummyHTTPResp(
+            {
+                "current": {
+                    "temperature_2m": 28.0,
+                    "apparent_temperature": 29.0,
+                    "relative_humidity_2m": 55,
+                    "dew_point_2m": 18.0,
+                    "wind_speed_10m": 14.5,
+                    "wind_direction_10m": 225,
+                    "wind_gusts_10m": 22.0,
+                    "uv_index": 6.2,
+                    "pressure_msl": 1014.0,
+                    "visibility": 18000.0,
+                    "weather_code": 0,
+                    "is_day": 1,
+                },
+                "hourly": {
+                    "time": ["2026-12-15T12:00"],
+                    "temperature_2m": [28.0],
+                    "weather_code": [0],
+                },
+                "daily": {
+                    "time": ["2026-12-15", "2026-12-16"],
+                    "temperature_2m_min": [18.0, 17.0],
+                    "temperature_2m_max": [30.0, 29.0],
+                    "weather_code": [0, 1],
+                    "sunrise": ["2026-12-15T06:45"],
+                    "sunset": ["2026-12-15T18:05"],
+                },
+            }
+        )
+
+    db = DatabaseManager(tmp_path / "weather_cards.db")
+    weather = WeatherAppModule(db, client=OpenMeteoClient(opener=_fake_open))
+    try:
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        assert weather._last_updated_lbl.text().startswith("Last updated:")
+        assert len(weather._metric_cards) == 6
+        assert "14.5" in weather._card_wind.value_lbl.text()
+        assert "55%" in weather._card_humidity.value_lbl.text()
+        assert "6.2" in weather._card_uv.value_lbl.text()
+        assert "High" in weather._card_uv.sub_lbl.text()
+        assert "1014" in weather._card_pressure.value_lbl.text()
+        assert "18.0 km" in weather._card_visibility.value_lbl.text()
+        assert "6:45 AM" in weather._card_sun.value_lbl.text()
+
+        # My Location detects city via HTTPS IP geolocation
+        weather.detect_my_location()
+        QThreadPool.globalInstance().waitForDone(3000)
+        qapp.processEvents()
+        assert "Pune" in weather._city_lbl.text()
+    finally:
+        weather.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_notes_checklist_full_width_inline_editor_and_buttons(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    _ = qapp
+    from PySide6.QtWidgets import QSizePolicy
+
+    db = DatabaseManager(tmp_path / "notes_row_ui.db")
+    notes = NotesChecklistsModule(db)
+    try:
+        QThreadPool.globalInstance().waitForDone(2000)
+        qapp.processEvents()
+        notes._type_combo.setCurrentText("Checklist")
+        notes._chk_input.setText("Review release notes")
+        notes.add_checklist_item()
+
+        idx_target = len(notes._checklist_items) - 1
+        row_w = notes._checklist_widget.itemWidget(notes._checklist_widget.item(idx_target))
+        assert isinstance(row_w, _ChecklistRowWidget)
+        assert row_w.edit_btn.text() == "Edit"
+        assert row_w.edit_btn.minimumWidth() >= 64
+        assert not row_w.edit_btn.icon().isNull()
+        assert row_w.del_btn.text() == "Delete"
+        assert row_w.del_btn.minimumWidth() >= 64
+        assert not row_w.del_btn.icon().isNull()
+        assert row_w.inline_edit.minimumHeight() >= 32
+        assert row_w.inline_edit.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+
+        # Cancel inline edit restores original text without saving changes
+        row_w.begin_inline_edit()
+        assert row_w.stack.currentIndex() == 1
+        row_w.inline_edit.setText("Discarded edit")
+        row_w.cancel_edit_btn.click()
+        assert row_w.stack.currentIndex() == 0
+        assert notes._checklist_items[idx_target]["text"] == "Review release notes"
+
+        # Save button commits edited text cleanly
+        row_w.begin_inline_edit()
+        row_w.inline_edit.setText("Approved release notes")
+        row_w.save_edit_btn.click()
+        assert notes._checklist_items[idx_target]["text"] == "Approved release notes"
     finally:
         notes.shutdown()
         QThreadPool.globalInstance().waitForDone(2000)

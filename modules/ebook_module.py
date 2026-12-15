@@ -23,8 +23,8 @@ import numpy as np
 import openpyxl
 import pptx
 import pymupdf
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -48,26 +48,30 @@ from PySide6.QtWidgets import (
 from core.database import DatabaseManager
 from core.paths import get_dictionary_db_path
 from core.security import create_secure_ssl_context, enforce_https_url, sanitize_file_path
-from core.theme_manager import ThemePalette, attach_themed_icon
+from core.theme_manager import DEFAULT_THEME_NAME, THEMES, ThemePalette, attach_themed_icon
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
 
 DICTIONARY_DB_PATH = get_dictionary_db_path()
-MAX_PAGE_CACHE = 16
+MAX_PAGE_CACHE = 24
+PDF_HIDPI_SUPERSAMPLE = 2.5
+DEFAULT_FONT_SIZE_PX = 16
+MIN_FONT_SIZE_PX = 12
+MAX_FONT_SIZE_PX = 34
 
 HIGHLIGHT_COLORS: list[tuple[str, str]] = [
     ("Yellow", "#FFF176"),
     ("Green", "#A5D6A7"),
-    ("Cyan", "#80DEEA"),
+    ("Blue", "#80DEEA"),
     ("Pink", "#F48FB1"),
     ("Orange", "#FFCC80"),
 ]
 
 INK_COLORS: list[tuple[str, str]] = [
-    ("Ink Black", "#1F2937"),
+    ("Black", "#1F2937"),
     ("Crimson", "#DC2626"),
-    ("Cobalt", "#2563EB"),
+    ("Royal Blue", "#2563EB"),
     ("Emerald", "#059669"),
     ("Amber", "#D97706"),
 ]
@@ -90,19 +94,29 @@ def _hex_to_rgb_tuple(hex_color: str) -> tuple[float, float, float]:
     return (c.redF(), c.greenF(), c.blueF())
 
 
-def _render_html_to_pdf_bytes(html_body: str, title: str = "Document") -> bytes:
+def _render_html_to_pdf_bytes(
+    html_body: str,
+    title: str = "Document",
+    font_size_px: int = DEFAULT_FONT_SIZE_PX,
+) -> bytes:
     """Convert clean HTML content into a paginated multi-page PDF byte stream via PyMuPDF Story."""
+    clamped_px = max(MIN_FONT_SIZE_PX, min(MAX_FONT_SIZE_PX, int(font_size_px)))
     wrapped_html = f"""
     <html>
       <head>
         <style>
-          body {{ font-family: sans-serif; font-size: 12pt; line-height: 1.5; color: #1a1a1a; }}
-          h1 {{ font-size: 18pt; margin-bottom: 10pt; }}
-          h2 {{ font-size: 14pt; margin-top: 14pt; margin-bottom: 6pt; }}
-          table {{ border-collapse: collapse; width: 100%; margin: 8pt 0; font-size: 10pt; }}
-          th, td {{ border: 1px solid #999; padding: 4pt 6pt; text-align: left; }}
+          body {{
+              font-family: Georgia, "Times New Roman", serif;
+              font-size: {clamped_px}px;
+              line-height: 1.65;
+              color: #1a1a1a;
+          }}
+          h1 {{ font-family: "Segoe UI", sans-serif; font-size: {round(clamped_px * 1.45)}px; margin-bottom: 12pt; line-height: 1.3; }}
+          h2 {{ font-family: "Segoe UI", sans-serif; font-size: {round(clamped_px * 1.2)}px; margin-top: 14pt; margin-bottom: 6pt; line-height: 1.35; }}
+          table {{ border-collapse: collapse; width: 100%; margin: 8pt 0; font-family: "Segoe UI", sans-serif; font-size: {max(10, clamped_px - 3)}px; }}
+          th, td {{ border: 1px solid #999; padding: 5pt 7pt; text-align: left; }}
           th {{ background: #efefef; }}
-          p, li {{ margin-bottom: 6pt; }}
+          p, li {{ margin-bottom: 8pt; }}
         </style>
       </head>
       <body>{html_body}</body>
@@ -110,7 +124,7 @@ def _render_html_to_pdf_bytes(html_body: str, title: str = "Document") -> bytes:
     """
     story = pymupdf.Story(html=wrapped_html)
     mediabox = pymupdf.paper_rect("a4")
-    where = mediabox + (46, 46, -46, -46)
+    where = mediabox + (44, 44, -44, -44)
 
     buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(buf)
@@ -124,8 +138,8 @@ def _render_html_to_pdf_bytes(html_body: str, title: str = "Document") -> bytes:
     return buf.getvalue()
 
 
-def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
-    """Parse DOCX, XLSX, PPTX, TXT, or MD natively and convert into paginated PDF bytes."""
+def extract_office_or_text_html(file_path: Path) -> str:
+    """Extract clean HTML from DOCX, XLSX, PPTX, TXT, or MD documents."""
     file_path = sanitize_file_path(
         file_path,
         allowed_extensions=(".docx", ".xlsx", ".xlsm", ".pptx", ".txt", ".md"),
@@ -152,7 +166,7 @@ def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
                 cells = "".join(f"<{tag}>{html.escape(c.text.strip())}</{tag}>" for c in row.cells)
                 parts.append(f"<tr>{cells}</tr>")
             parts.append("</table>")
-        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty document)</p>", file_path.stem)
+        return "\n".join(parts) or "<p>(Empty document)</p>"
 
     if ext in (".xlsx", ".xlsm"):
         wb = openpyxl.load_workbook(str(file_path), data_only=True, read_only=True)
@@ -177,7 +191,7 @@ def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
                 parts.append("</table>")
         finally:
             wb.close()
-        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty workbook)</p>", file_path.stem)
+        return "\n".join(parts) or "<p>(Empty workbook)</p>"
 
     if ext == ".pptx":
         prs = pptx.Presentation(str(file_path))
@@ -197,12 +211,20 @@ def convert_office_or_text_to_pdf_bytes(file_path: Path) -> bytes:
                         cells = "".join(f"<{tag}>{html.escape(c.text.strip())}</{tag}>" for c in row.cells)
                         parts.append(f"<tr>{cells}</tr>")
                     parts.append("</table>")
-        return _render_html_to_pdf_bytes("\n".join(parts) or "<p>(Empty presentation)</p>", file_path.stem)
+        return "\n".join(parts) or "<p>(Empty presentation)</p>"
 
-    # Plain text / Markdown
     raw = file_path.read_text(encoding="utf-8", errors="replace")
     lines = [f"<p>{html.escape(line)}</p>" if line.strip() else "<br/>" for line in raw.splitlines()]
-    return _render_html_to_pdf_bytes("\n".join(lines) or "<p>(Empty file)</p>", file_path.stem)
+    return "\n".join(lines) or "<p>(Empty file)</p>"
+
+
+def convert_office_or_text_to_pdf_bytes(
+    file_path: Path,
+    font_size_px: int = DEFAULT_FONT_SIZE_PX,
+) -> bytes:
+    """Parse DOCX, XLSX, PPTX, TXT, or MD natively and convert into paginated PDF bytes."""
+    body_html = extract_office_or_text_html(file_path)
+    return _render_html_to_pdf_bytes(body_html, file_path.stem, font_size_px=font_size_px)
 
 
 class OfflineDictionaryService:
@@ -391,7 +413,7 @@ class AnnotatedPageCanvas(QWidget):
     def set_page_pixmap(self, pixmap: QPixmap, scale: float) -> None:
         self._pixmap = pixmap
         self._scale = max(0.1, scale)
-        self.setFixedSize(pixmap.size())
+        self.setFixedSize(pixmap.deviceIndependentSize().toSize())
         self.update()
 
     def set_annotations(
@@ -633,8 +655,16 @@ class EbookReaderModule(BaseModuleScreen):
         self._current_title = "SmartDesk Quick Guide"
         self._current_page = 0
         self._zoom = 1.25
+        self._font_size = DEFAULT_FONT_SIZE_PX
+        self._reflowable_html: str | None = WELCOME_HTML
         self._reading_mode = "Standard"  # "Standard" | "B&W" | "Sepia"
         self._night_variant = False
+        self._last_palette: ThemePalette = THEMES[DEFAULT_THEME_NAME].day
+
+        ui_font = QFont("Segoe UI")
+        ui_font.setPointSizeF(10.5)
+        ui_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        self.setFont(ui_font)
 
         self._page_cache: OrderedDict[tuple[int, int, str, bool], QPixmap] = OrderedDict()
         self._highlights: dict[str, list[dict[str, Any]]] = {}
@@ -653,6 +683,8 @@ class EbookReaderModule(BaseModuleScreen):
         self._bw_btn: QPushButton | None = None
         self._sepia_btn: QPushButton | None = None
         self._tool_buttons: dict[str, QPushButton] = {}
+        self._hl_swatch_buttons: list[QPushButton] = []
+        self._ink_swatch_buttons: list[QPushButton] = []
 
         self._build_ui()
         self._open_builtin_welcome()
@@ -701,70 +733,167 @@ class EbookReaderModule(BaseModuleScreen):
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(10)
 
-        # Annotation & Navigation Toolbar (strictly inside Ebook module)
+        # Grouped Annotation & Navigation Toolbar (strictly inside Ebook module)
         toolbar = QFrame()
         toolbar.setObjectName("PanelSurface")
-        tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(10, 6, 10, 6)
-        tb.setSpacing(6)
+        tb_outer = QVBoxLayout(toolbar)
+        tb_outer.setContentsMargins(12, 8, 12, 8)
+        tb_outer.setSpacing(6)
+
+        def _make_vdiv() -> QFrame:
+            div = QFrame()
+            div.setFrameShape(QFrame.Shape.VLine)
+            div.setFrameShadow(QFrame.Shadow.Sunken)
+            div.setFixedWidth(2)
+            return div
+
+        tb_row1 = QHBoxLayout()
+        tb_row1.setSpacing(6)
 
         self._toc_btn = QPushButton("TOC")
         self._toc_btn.setObjectName("EbookTocToggleBtn")
         self._toc_btn.setCheckable(True)
+        self._toc_btn.setToolTip("Toggle Table of Contents")
         self._toc_btn.clicked.connect(lambda checked: self._toc_drawer.setVisible(checked))
-        tb.addWidget(self._toc_btn)
+        tb_row1.addWidget(self._toc_btn)
 
-        for tool_name in ("Select", "Highlight", "Pen", "Pencil", "Comment", "Eraser"):
+        for utility_name in ("Select", "Eraser"):
+            btn = QPushButton(utility_name)
+            btn.setCheckable(True)
+            btn.setChecked(utility_name == "Select")
+            btn.clicked.connect(lambda _c=False, t=utility_name: self._select_tool(t))
+            self._tool_buttons[utility_name] = btn
+            tb_row1.addWidget(btn)
+
+        tb_row1.addWidget(_make_vdiv())
+
+        # Group 1 (Highlighter): Toggle + 5 Highlighter color swatches
+        hl_grp_lbl = QLabel("Highlighter:")
+        hl_grp_lbl.setObjectName("SecondaryLabel")
+        tb_row1.addWidget(hl_grp_lbl)
+        hl_btn = QPushButton("Highlighter")
+        hl_btn.setObjectName("EbookHighlighterBtn")
+        hl_btn.setCheckable(True)
+        hl_btn.clicked.connect(lambda _c=False: self._select_tool("Highlight"))
+        self._tool_buttons["Highlight"] = hl_btn
+        tb_row1.addWidget(hl_btn)
+
+        for idx, (cname, chex) in enumerate(HIGHLIGHT_COLORS):
+            sw = QPushButton("")
+            sw.setObjectName(f"EbookHlSwatch_{idx}")
+            sw.setCheckable(True)
+            sw.setChecked(idx == 0)
+            sw.setFixedSize(26, 26)
+            sw.setToolTip(f"Highlight: {cname}")
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.clicked.connect(lambda _c=False, c=chex, s_idx=idx: self._select_highlight_swatch(s_idx, c))
+            self._hl_swatch_buttons.append(sw)
+            tb_row1.addWidget(sw)
+
+        tb_row1.addWidget(_make_vdiv())
+
+        # Group 2 (Pen & Pencil): Pen + Pencil toggles + 5 Ink color swatches + width
+        ink_grp_lbl = QLabel("Pen & Pencil:")
+        ink_grp_lbl.setObjectName("SecondaryLabel")
+        tb_row1.addWidget(ink_grp_lbl)
+        for tool_name in ("Pen", "Pencil"):
             btn = QPushButton(tool_name)
             btn.setCheckable(True)
-            btn.setChecked(tool_name == "Select")
             btn.clicked.connect(lambda _c=False, t=tool_name: self._select_tool(t))
             self._tool_buttons[tool_name] = btn
-            tb.addWidget(btn)
+            tb_row1.addWidget(btn)
 
-        self._hl_color_combo = QComboBox()
-        self._hl_color_combo.setMinimumWidth(90)
-        for cname, chex in HIGHLIGHT_COLORS:
-            self._hl_color_combo.addItem(cname, userData=chex)
-        self._hl_color_combo.currentIndexChanged.connect(
-            lambda idx: self._canvas.set_highlight_color(self._hl_color_combo.itemData(idx))
-        )
-        tb.addWidget(self._hl_color_combo)
-
-        self._ink_color_combo = QComboBox()
-        self._ink_color_combo.setMinimumWidth(95)
-        for cname, chex in INK_COLORS:
-            self._ink_color_combo.addItem(cname, userData=chex)
-        self._ink_color_combo.currentIndexChanged.connect(
-            lambda idx: self._canvas.set_ink_color(self._ink_color_combo.itemData(idx))
-        )
-        tb.addWidget(self._ink_color_combo)
+        for idx, (cname, chex) in enumerate(INK_COLORS):
+            sw = QPushButton("")
+            sw.setObjectName(f"EbookInkSwatch_{idx}")
+            sw.setCheckable(True)
+            sw.setChecked(idx == 0)
+            sw.setFixedSize(26, 26)
+            sw.setToolTip(f"Ink Color: {cname}")
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.clicked.connect(lambda _c=False, c=chex, s_idx=idx: self._select_ink_swatch(s_idx, c))
+            self._ink_swatch_buttons.append(sw)
+            tb_row1.addWidget(sw)
 
         self._thickness_spin = QSpinBox()
         self._thickness_spin.setRange(1, 12)
         self._thickness_spin.setValue(3)
         self._thickness_spin.setPrefix("px ")
         self._thickness_spin.valueChanged.connect(lambda v: self._canvas.set_stroke_width(v))
-        tb.addWidget(self._thickness_spin)
+        tb_row1.addWidget(self._thickness_spin)
+        tb_row1.addStretch(1)
+        tb_outer.addLayout(tb_row1)
 
-        undo_hl_btn = QPushButton("Undo Highlight")
-        attach_themed_icon(undo_hl_btn, "undo")
-        undo_hl_btn.clicked.connect(self.undo_last_highlight)
-        undo_ann_btn = QPushButton("Undo Annotation")
-        attach_themed_icon(undo_ann_btn, "undo")
-        undo_ann_btn.clicked.connect(self.undo_last_annotation)
-        tb.addWidget(undo_hl_btn)
-        tb.addWidget(undo_ann_btn)
+        # Row 2: Comments group, Working Font Size selector, Icon-based Undo buttons, Dictionary lookup
+        tb_row2 = QHBoxLayout()
+        tb_row2.setSpacing(8)
 
-        tb.addStretch(1)
+        cmt_grp_lbl = QLabel("Comments:")
+        cmt_grp_lbl.setObjectName("SecondaryLabel")
+        tb_row2.addWidget(cmt_grp_lbl)
+        cmt_btn = QPushButton("Add Comment")
+        cmt_btn.setObjectName("EbookCommentBtn")
+        cmt_btn.setCheckable(True)
+        cmt_btn.clicked.connect(lambda _c=False: self._select_tool("Comment"))
+        self._tool_buttons["Comment"] = cmt_btn
+        tb_row2.addWidget(cmt_btn)
+
+        tb_row2.addWidget(_make_vdiv())
+
+        font_lbl = QLabel("Font Size:")
+        font_lbl.setObjectName("SecondaryLabel")
+        self._font_dec_btn = QPushButton("-")
+        self._font_dec_btn.setObjectName("EbookFontDecBtn")
+        self._font_dec_btn.setFixedWidth(34)
+        self._font_dec_btn.setToolTip("Decrease reading font size")
+        self._font_dec_btn.clicked.connect(lambda _c=False: self.adjust_font_size(-2))
+
+        self._font_size_lbl = QLabel(f"{self._font_size}px")
+        self._font_size_lbl.setObjectName("EbookFontSizeLabel")
+        self._font_size_lbl.setMinimumWidth(42)
+        self._font_size_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._font_inc_btn = QPushButton("+")
+        self._font_inc_btn.setObjectName("EbookFontIncBtn")
+        self._font_inc_btn.setFixedWidth(34)
+        self._font_inc_btn.setToolTip("Increase reading font size")
+        self._font_inc_btn.clicked.connect(lambda _c=False: self.adjust_font_size(2))
+
+        tb_row2.addWidget(font_lbl)
+        tb_row2.addWidget(self._font_dec_btn)
+        tb_row2.addWidget(self._font_size_lbl)
+        tb_row2.addWidget(self._font_inc_btn)
+
+        tb_row2.addWidget(_make_vdiv())
+
+        self._undo_hl_btn = QPushButton("Undo Highlight")
+        self._undo_hl_btn.setObjectName("EbookUndoHighlightBtn")
+        self._undo_hl_btn.setToolTip("Undo last highlight")
+        self._undo_hl_btn.setMinimumWidth(142)
+        attach_themed_icon(self._undo_hl_btn, "undo")
+        self._undo_hl_btn.clicked.connect(self.undo_last_highlight)
+
+        self._undo_ann_btn = QPushButton("Undo Markup")
+        self._undo_ann_btn.setObjectName("EbookUndoMarkupBtn")
+        self._undo_ann_btn.setToolTip("Undo last pen, pencil, or comment markup")
+        self._undo_ann_btn.setMinimumWidth(134)
+        attach_themed_icon(self._undo_ann_btn, "undo")
+        self._undo_ann_btn.clicked.connect(self.undo_last_annotation)
+
+        tb_row2.addWidget(self._undo_hl_btn)
+        tb_row2.addWidget(self._undo_ann_btn)
+        tb_row2.addStretch(1)
 
         # Quick Dictionary lookup box
         self._dict_input = QLineEdit()
         self._dict_input.setObjectName("EbookDictSearchInput")
         self._dict_input.setPlaceholderText("Define word...")
-        self._dict_input.setFixedWidth(130)
+        self._dict_input.setFixedWidth(150)
         self._dict_input.returnPressed.connect(lambda: self.lookup_word(self._dict_input.text()))
-        tb.addWidget(self._dict_input)
+        tb_row2.addWidget(self._dict_input)
+        tb_outer.addLayout(tb_row2)
+
+        self._refresh_swatch_styles()
         root.addWidget(toolbar)
 
         # Page navigation & Bookmark bar
@@ -841,13 +970,91 @@ class EbookReaderModule(BaseModuleScreen):
         self._dict_card = DictionaryCard()
         root.addWidget(self._dict_card)
 
+    def _refresh_swatch_styles(self) -> None:
+        border_col = self._last_palette.border
+        active_col = self._last_palette.accent
+        for idx, (_name, chex) in enumerate(HIGHLIGHT_COLORS):
+            if idx < len(self._hl_swatch_buttons):
+                sw = self._hl_swatch_buttons[idx]
+                ring = f"2.5px solid {active_col}" if sw.isChecked() else f"1.5px solid {border_col}"
+                sw.setStyleSheet(
+                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 6px; padding: 0px; min-height: 24px; }}"
+                )
+        for idx, (_name, chex) in enumerate(INK_COLORS):
+            if idx < len(self._ink_swatch_buttons):
+                sw = self._ink_swatch_buttons[idx]
+                ring = f"2.5px solid {active_col}" if sw.isChecked() else f"1.5px solid {border_col}"
+                sw.setStyleSheet(
+                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 13px; padding: 0px; min-height: 24px; }}"
+                )
+
+    def _select_highlight_swatch(self, selected_idx: int, hex_color: str) -> None:
+        for idx, sw in enumerate(self._hl_swatch_buttons):
+            sw.setChecked(idx == selected_idx)
+        self._canvas.set_highlight_color(hex_color)
+        self._select_tool("Highlight")
+        self._refresh_swatch_styles()
+
+    def _select_ink_swatch(self, selected_idx: int, hex_color: str) -> None:
+        for idx, sw in enumerate(self._ink_swatch_buttons):
+            sw.setChecked(idx == selected_idx)
+        self._canvas.set_ink_color(hex_color)
+        if self._canvas._tool not in ("Pen", "Pencil"):
+            self._select_tool("Pen")
+        self._refresh_swatch_styles()
+
+    def adjust_font_size(self, delta: int) -> None:
+        self.set_font_size(self._font_size + delta)
+
+    def set_font_size(self, size_px: int) -> None:
+        clamped = max(MIN_FONT_SIZE_PX, min(MAX_FONT_SIZE_PX, int(size_px)))
+        if clamped == self._font_size:
+            return
+        self._font_size = clamped
+        self._font_size_lbl.setText(f"{clamped}px")
+
+        if self._reflowable_html is not None:
+            ratio = self._current_page / max(1, len(self._doc) - 1) if self._doc and len(self._doc) > 1 else 0.0
+            pdf_bytes = _render_html_to_pdf_bytes(
+                self._reflowable_html, self._current_title, font_size_px=self._font_size
+            )
+            new_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+            with self._doc_lock:
+                if self._doc is not None:
+                    self._doc.close()
+                self._doc = new_doc
+                self._doc_generation += 1
+            total = max(1, len(new_doc))
+            self._page_spin.blockSignals(True)
+            self._page_spin.setMaximum(total)
+            self._page_spin.blockSignals(False)
+            self._page_count_lbl.setText(f"/ {total}")
+            self._current_page = min(total - 1, max(0, int(round(ratio * max(0, total - 1)))))
+        elif self._doc is not None and getattr(self._doc, "is_reflowable", False):
+            with self._doc_lock:
+                self._doc.layout(rect=pymupdf.Rect(0, 0, 507, 754), fontsize=float(clamped))
+                self._doc_generation += 1
+            total = max(1, len(self._doc))
+            self._page_spin.blockSignals(True)
+            self._page_spin.setMaximum(total)
+            self._page_spin.blockSignals(False)
+            self._page_count_lbl.setText(f"/ {total}")
+            self._current_page = min(self._current_page, total - 1)
+        else:
+            self._zoom = round(1.25 * (clamped / float(DEFAULT_FONT_SIZE_PX)), 2)
+
+        self._page_cache.clear()
+        self._render_current_page()
+        self._save_book_state_async()
+
     def _select_tool(self, tool_name: str) -> None:
         for name, btn in self._tool_buttons.items():
             btn.setChecked(name == tool_name)
         self._canvas.set_tool(tool_name)
 
     def _open_builtin_welcome(self) -> None:
-        pdf_bytes = _render_html_to_pdf_bytes(WELCOME_HTML, "Welcome")
+        self._reflowable_html = WELCOME_HTML
+        pdf_bytes = _render_html_to_pdf_bytes(WELCOME_HTML, "Welcome", font_size_px=self._font_size)
         self._open_pdf_bytes("builtin://welcome", "SmartDesk Quick Guide", pdf_bytes)
 
     def prompt_open_book(self) -> None:
@@ -867,17 +1074,22 @@ class EbookReaderModule(BaseModuleScreen):
         )
         ext = safe_path.suffix.lower()
         self._book_title_lbl.setText(f"Loading {safe_path.name}...")
+        cur_font = self._font_size
 
-        def _load() -> tuple[str, str, bytes | None]:
+        def _load() -> tuple[str, str, str | None, bytes | None]:
             if ext in (".pdf", ".epub"):
-                return str(safe_path), safe_path.name, None
-            pdf_bytes = convert_office_or_text_to_pdf_bytes(safe_path)
-            return str(safe_path), safe_path.name, pdf_bytes
+                return str(safe_path), safe_path.name, None, None
+            body_html = extract_office_or_text_html(safe_path)
+            pdf_bytes = _render_html_to_pdf_bytes(body_html, safe_path.stem, font_size_px=cur_font)
+            return str(safe_path), safe_path.name, body_html, pdf_bytes
 
-        def _done(res: tuple[str, str, bytes | None]) -> None:
-            path_s, title, pdf_bytes = res
+        def _done(res: tuple[str, str, str | None, bytes | None]) -> None:
+            path_s, title, body_html, pdf_bytes = res
+            self._reflowable_html = body_html
             if pdf_bytes is None:
                 doc = pymupdf.open(path_s)
+                if getattr(doc, "is_reflowable", False):
+                    doc.layout(rect=pymupdf.Rect(0, 0, 507, 754), fontsize=float(self._font_size))
                 self._attach_document(path_s, title, doc)
             else:
                 self._open_pdf_bytes(path_s, title, pdf_bytes)
@@ -963,6 +1175,9 @@ class EbookReaderModule(BaseModuleScreen):
         self._save_book_state_async()
 
     def apply_theme(self, palette: ThemePalette) -> None:
+        self._last_palette = palette
+        super().apply_theme(palette)
+        self._refresh_swatch_styles()
         is_dark = QColor(palette.bg_primary).lightness() < 128
         if is_dark != self._night_variant:
             self._night_variant = is_dark
@@ -996,16 +1211,18 @@ class EbookReaderModule(BaseModuleScreen):
         reading_mode: str,
         night_variant: bool,
         expected_gen: int | None = None,
-    ) -> QImage | None:
+    ) -> tuple[QImage, float] | None:
+        render_scale = max(PDF_HIDPI_SUPERSAMPLE, float(zoom) * 2.0)
         with self._doc_lock:
             if self._doc is None or not (0 <= page_idx < len(self._doc)):
                 return None
             if expected_gen is not None and self._doc_generation != expected_gen:
                 return None
             page = self._doc[page_idx]
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(render_scale, render_scale), alpha=False)
             qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
-        return apply_reading_tint(qimg, reading_mode, night_mode=night_variant)
+        dpr = render_scale / max(0.1, float(zoom))
+        return apply_reading_tint(qimg, reading_mode, night_mode=night_variant), dpr
 
     def _render_current_page(self) -> None:
         if self._doc is None or len(self._doc) == 0:
@@ -1016,12 +1233,14 @@ class EbookReaderModule(BaseModuleScreen):
         if pixmap is not None:
             self._page_cache.move_to_end(cache_key)
         else:
-            tinted = self._render_page_qimage(
+            rendered = self._render_page_qimage(
                 self._current_page, self._zoom, self._reading_mode, self._night_variant
             )
-            if tinted is None:
+            if rendered is None:
                 return
+            tinted, dpr = rendered
             pixmap = QPixmap.fromImage(tinted)
+            pixmap.setDevicePixelRatio(dpr)
             self._page_cache[cache_key] = pixmap
             while len(self._page_cache) > MAX_PAGE_CACHE:
                 self._page_cache.popitem(last=False)
@@ -1046,29 +1265,34 @@ class EbookReaderModule(BaseModuleScreen):
         mode = self._reading_mode
         night = self._night_variant
         targets = [
-            p for p in (self._current_page - 1, self._current_page + 1)
-            if 0 <= p < total and (p, zoom_bucket, mode, night) not in self._page_cache
+            self._current_page + offset
+            for offset in (-1, 1, -2, 2)
+            if 0 <= self._current_page + offset < total
+            and (self._current_page + offset, zoom_bucket, mode, night) not in self._page_cache
         ]
         if not targets:
             return
 
-        def _prewarm() -> list[tuple[int, int, str, bool, QImage]]:
-            rendered: list[tuple[int, int, str, bool, QImage]] = []
+        def _prewarm() -> list[tuple[int, int, str, bool, QImage, float]]:
+            rendered: list[tuple[int, int, str, bool, QImage, float]] = []
             for p_idx in targets:
-                qimg = self._render_page_qimage(p_idx, zoom, mode, night, expected_gen=gen)
-                if qimg is not None:
-                    rendered.append((p_idx, zoom_bucket, mode, night, qimg))
+                res = self._render_page_qimage(p_idx, zoom, mode, night, expected_gen=gen)
+                if res is not None:
+                    qimg, dpr = res
+                    rendered.append((p_idx, zoom_bucket, mode, night, qimg, dpr))
             return rendered
 
         submit_task(_prewarm, on_success=self._on_prewarmed_pages)
 
-    def _on_prewarmed_pages(self, items: list[tuple[int, int, str, bool, QImage]]) -> None:
-        for p_idx, zb, mode, night, qimg in items:
+    def _on_prewarmed_pages(self, items: list[tuple[int, int, str, bool, QImage, float]]) -> None:
+        for p_idx, zb, mode, night, qimg, dpr in items:
             if zb != int(round(self._zoom * 100)) or mode != self._reading_mode or night != self._night_variant:
                 continue
             key = (p_idx, zb, mode, night)
             if key not in self._page_cache:
-                self._page_cache[key] = QPixmap.fromImage(qimg)
+                pm = QPixmap.fromImage(qimg)
+                pm.setDevicePixelRatio(dpr)
+                self._page_cache[key] = pm
                 while len(self._page_cache) > MAX_PAGE_CACHE:
                     self._page_cache.popitem(last=False)
 
@@ -1322,7 +1546,7 @@ class EbookReaderModule(BaseModuleScreen):
         def _query() -> dict[str, Any] | None:
             return self.db.query_one(
                 """
-                SELECT current_page, zoom, reading_mode, annotations_json, bookmarks_json
+                SELECT current_page, zoom, reading_mode, font_size, annotations_json, bookmarks_json
                 FROM ebook_progress WHERE file_path = ?
                 """,
                 (file_key,),
@@ -1341,6 +1565,9 @@ class EbookReaderModule(BaseModuleScreen):
                 pass
             self._zoom = float(row.get("zoom") or 1.25)
             self._reading_mode = str(row.get("reading_mode") or self._reading_mode)
+            saved_fs = int(row.get("font_size") or DEFAULT_FONT_SIZE_PX)
+            self._font_size = max(MIN_FONT_SIZE_PX, min(MAX_FONT_SIZE_PX, saved_fs))
+            self._font_size_lbl.setText(f"{self._font_size}px")
             self.go_to_page(int(row.get("current_page") or 0))
             self._render_current_page()
 
@@ -1353,6 +1580,7 @@ class EbookReaderModule(BaseModuleScreen):
             self._current_page,
             self._zoom,
             self._reading_mode,
+            self._font_size,
             json.dumps(
                 {
                     "highlights": self._highlights,
@@ -1371,12 +1599,13 @@ class EbookReaderModule(BaseModuleScreen):
             self.db.execute(
                 """
                 INSERT INTO ebook_progress (file_path, title, scroll_pos, current_page, zoom, reading_mode, font_size, annotations_json, bookmarks_json, updated_at)
-                VALUES (?, ?, 0, ?, ?, ?, 15, ?, ?, ?)
+                VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_path) DO UPDATE SET
                     title = excluded.title,
                     current_page = excluded.current_page,
                     zoom = excluded.zoom,
                     reading_mode = excluded.reading_mode,
+                    font_size = excluded.font_size,
                     annotations_json = excluded.annotations_json,
                     bookmarks_json = excluded.bookmarks_json,
                     updated_at = excluded.updated_at
