@@ -430,12 +430,21 @@ def test_qa_theme_speed_contrast_and_all_6_module_fixes(qapp, tmp_path: Path, mo
             assert radio._eq_preset == pname
             assert radio._eq_bands == expected_bands
 
-        # 3. Sound Recorder: timer reset to 00:00:00, MB/min estimates, and multimedia init
+        # 3. Sound Recorder: scrollable container, >=220px library in Basic & Advance, no converter overlap, timer reset
         win.open_module("recorder")
         rec = win.modules["recorder"]
+        from PySide6.QtWidgets import QScrollArea
+        assert isinstance(rec._body_scroll, QScrollArea)
+        rec.set_recorder_mode("Basic")
+        qapp.processEvents()
+        assert rec._recordings_table.minimumHeight() >= 220
         for fmt in ("ogg", "m4a", "mp3", "wav"):
             assert "MB/min" in format_storage_rate_label(fmt, "128k")
         rec.set_recorder_mode("Advance")
+        qapp.processEvents()
+        assert rec._recordings_table.minimumHeight() >= 220
+        assert not rec._conv_browse_btn.geometry().intersects(rec._conv_save_as_btn.geometry())
+        assert not rec._conv_save_as_btn.geometry().intersects(rec._conv_run_btn.geometry())
         assert all("MB/min" in rec._format_combo.itemText(i) for i in range(rec._format_combo.count()))
         rec._is_recording = True
         rec._elapsed_seconds = 7

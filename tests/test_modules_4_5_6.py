@@ -11,7 +11,7 @@ import docx
 import openpyxl
 import pptx
 import pymupdf
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtGui import QColor, QImage
 
 from core.database import DatabaseManager
@@ -492,13 +492,57 @@ def test_ebook_fonts_grouped_swatches_hidpi_and_undo(qapp, tmp_path: Path) -> No
         assert "Segoe UI" in ebook.font().family()
         assert abs(ebook.font().pointSizeF() - 10.5) < 0.2
 
-        # Grouped swatches (5 highlight + 5 ink) & non-clipped icon Undo buttons
+        # Grouped swatches (5 highlight + 5 ink) & non-clipped icon Undo buttons inside single-line scrollable bar
+        from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea
+        ebook.resize(1120, 720)
+        ebook.show()
+        qapp.processEvents()
+
+        assert isinstance(ebook._toolbar_scroll, QScrollArea)
+        assert ebook._toolbar_scroll.widgetResizable() is True
+        assert ebook._toolbar_scroll.height() == 44
+        assert ebook._toolbar_scroll.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert isinstance(ebook._toolbar_bar.layout(), QHBoxLayout)
+
         assert len(ebook._hl_swatch_buttons) == 5
         assert len(ebook._ink_swatch_buttons) == 5
+        assert all(sw.width() == 18 and sw.height() == 18 for sw in ebook._hl_swatch_buttons)
+        assert all(sw.width() == 18 and sw.height() == 18 for sw in ebook._ink_swatch_buttons)
         assert not ebook._undo_hl_btn.icon().isNull()
         assert not ebook._undo_ann_btn.icon().isNull()
         assert ebook._undo_hl_btn.text() == "Undo Highlight"
         assert ebook._undo_ann_btn.text() == "Undo Markup"
+
+        # Verify Highlighter, swatches, Pen/Pencil, Comment, Undo, Bookmark, Prev/Next are all in _toolbar_bar with zero overlap
+        bar_layout = ebook._toolbar_bar.layout()
+        bar_widgets = [
+            bar_layout.itemAt(i).widget()
+            for i in range(bar_layout.count())
+            if bar_layout.itemAt(i).widget() is not None
+        ]
+        for expected_w in (
+            ebook._tool_buttons["Highlight"],
+            ebook._hl_swatch_buttons[0],
+            ebook._tool_buttons["Pen"],
+            ebook._tool_buttons["Pencil"],
+            ebook._ink_swatch_buttons[0],
+            ebook._tool_buttons["Comment"],
+            ebook._undo_hl_btn,
+            ebook._undo_ann_btn,
+            ebook._bookmark_btn,
+            ebook._prev_btn,
+            ebook._page_spin,
+            ebook._next_btn,
+        ):
+            assert expected_w in bar_widgets
+
+        for i in range(len(bar_widgets) - 1):
+            assert not bar_widgets[i].geometry().intersects(bar_widgets[i + 1].geometry())
+
+        # Row 1 controls check + Copy page text
+        row1_ctrls = ebook.create_action_controls()
+        assert len(row1_ctrls) >= 5
+        ebook.copy_current_page_text()
 
         ebook._select_highlight_swatch(2, "#80DEEA")
         assert ebook._canvas._tool == "Highlight"

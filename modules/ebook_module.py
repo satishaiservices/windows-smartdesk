@@ -26,6 +26,7 @@ import pymupdf
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -686,29 +687,68 @@ class EbookReaderModule(BaseModuleScreen):
         self._hl_swatch_buttons: list[QPushButton] = []
         self._ink_swatch_buttons: list[QPushButton] = []
 
+        # Row 1 controls (initialized here so standalone tests and ChildScreenContainer share them)
+        self._open_btn = QPushButton("Open Book", self)
+        self._open_btn.setObjectName("EbookOpenBtn")
+        self._open_btn.clicked.connect(self.prompt_open_book)
+
+        self._export_btn = QPushButton("Export", self)
+        self._export_btn.setObjectName("AccentButton")
+        self._export_btn.setToolTip("Export Annotated Copy (PDF)")
+        attach_themed_icon(self._export_btn, "export", role="accent_text")
+        self._export_btn.clicked.connect(self.prompt_export_annotated_pdf)
+
+        self._toc_btn = QPushButton("TOC", self)
+        self._toc_btn.setObjectName("EbookTocToggleBtn")
+        self._toc_btn.setCheckable(True)
+        self._toc_btn.setToolTip("Toggle Table of Contents")
+        self._toc_btn.clicked.connect(lambda checked: self._toc_drawer.setVisible(checked))
+
+        self._copy_page_btn = QPushButton("Copy", self)
+        self._copy_page_btn.setObjectName("EbookCopyPageBtn")
+        self._copy_page_btn.setToolTip("Copy current page text to clipboard")
+        self._copy_page_btn.clicked.connect(self.copy_current_page_text)
+
+        self._font_dec_btn = QPushButton("-", self)
+        self._font_dec_btn.setObjectName("EbookFontDecBtn")
+        self._font_dec_btn.setFixedWidth(30)
+        self._font_dec_btn.setToolTip("Decrease reading font size")
+        self._font_dec_btn.clicked.connect(lambda _c=False: self.adjust_font_size(-2))
+
+        self._font_size_lbl = QLabel(f"{self._font_size}px", self)
+        self._font_size_lbl.setObjectName("EbookFontSizeLabel")
+        self._font_size_lbl.setMinimumWidth(40)
+        self._font_size_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._font_inc_btn = QPushButton("+", self)
+        self._font_inc_btn.setObjectName("EbookFontIncBtn")
+        self._font_inc_btn.setFixedWidth(30)
+        self._font_inc_btn.setToolTip("Increase reading font size")
+        self._font_inc_btn.clicked.connect(lambda _c=False: self.adjust_font_size(2))
+
         self._build_ui()
         self._open_builtin_welcome()
 
     def create_action_controls(self) -> list[QWidget]:
-        open_btn = QPushButton("Open Book")
-        open_btn.clicked.connect(self.prompt_open_book)
+        """Row 1 main reader controls placed in the Child top bar."""
+        font_group = QWidget(self)
+        fg_l = QHBoxLayout(font_group)
+        fg_l.setContentsMargins(0, 0, 0, 0)
+        fg_l.setSpacing(4)
+        fg_l.addWidget(self._font_dec_btn)
+        fg_l.addWidget(self._font_size_lbl)
+        fg_l.addWidget(self._font_inc_btn)
+        return [self._open_btn, self._export_btn, self._toc_btn, self._copy_page_btn, font_group]
 
-        export_btn = QPushButton("Export Annotated Copy")
-        export_btn.setObjectName("AccentButton")
-        attach_themed_icon(export_btn, "export", role="accent_text")
-        export_btn.clicked.connect(self.prompt_export_annotated_pdf)
-
-        zoom_out = QPushButton("-")
-        zoom_out.setObjectName("CompactButton")
-        zoom_out.setFixedWidth(34)
-        zoom_out.clicked.connect(lambda _c=False: self.adjust_zoom(-0.15))
-
-        zoom_in = QPushButton("+")
-        zoom_in.setObjectName("CompactButton")
-        zoom_in.setFixedWidth(34)
-        zoom_in.clicked.connect(lambda _c=False: self.adjust_zoom(0.15))
-
-        return [open_btn, export_btn, zoom_out, zoom_in]
+    def copy_current_page_text(self) -> None:
+        if self._doc is None or not (0 <= self._current_page < len(self._doc)):
+            return
+        txt = self._doc[self._current_page].get_text("text").strip()
+        cb = QApplication.clipboard()
+        if cb is not None and txt:
+            cb.setText(txt)
+            self._copy_page_btn.setText("Copied!")
+            QTimer.singleShot(1400, lambda: self._copy_page_btn.setText("Copy"))
 
     def create_reading_mode_controls(self) -> list[QWidget]:
         """Exclusive B&W and Sepia toggles placed next to [Day | Night | Auto]."""
@@ -730,206 +770,192 @@ class EbookReaderModule(BaseModuleScreen):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 8, 14, 10)
+        root.setSpacing(8)
 
-        # Grouped Annotation & Navigation Toolbar (strictly inside Ebook module)
-        toolbar = QFrame()
-        toolbar.setObjectName("PanelSurface")
-        tb_outer = QVBoxLayout(toolbar)
-        tb_outer.setContentsMargins(12, 8, 12, 8)
-        tb_outer.setSpacing(6)
+        # Single Compact Horizontal Markup & Navigation Toolbar (Row 2)
+        toolbar_frame = QFrame()
+        toolbar_frame.setObjectName("PanelSurface")
+        tf_layout = QVBoxLayout(toolbar_frame)
+        tf_layout.setContentsMargins(0, 0, 0, 0)
+        tf_layout.setSpacing(0)
+
+        self._toolbar_scroll = QScrollArea()
+        self._toolbar_scroll.setObjectName("EbookToolbarScroll")
+        self._toolbar_scroll.setWidgetResizable(True)
+        self._toolbar_scroll.setFixedHeight(44)
+        self._toolbar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._toolbar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._toolbar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        self._toolbar_bar = QWidget()
+        self._toolbar_bar.setObjectName("EbookCompactToolbarBar")
+        tb = QHBoxLayout(self._toolbar_bar)
+        tb.setContentsMargins(8, 4, 8, 4)
+        tb.setSpacing(6)
 
         def _make_vdiv() -> QFrame:
             div = QFrame()
+            div.setObjectName("EbookToolbarDivider")
             div.setFrameShape(QFrame.Shape.VLine)
-            div.setFrameShadow(QFrame.Shadow.Sunken)
-            div.setFixedWidth(2)
+            div.setFixedWidth(1)
+            div.setFixedHeight(22)
             return div
 
-        tb_row1 = QHBoxLayout()
-        tb_row1.setSpacing(6)
-
-        self._toc_btn = QPushButton("TOC")
-        self._toc_btn.setObjectName("EbookTocToggleBtn")
-        self._toc_btn.setCheckable(True)
-        self._toc_btn.setToolTip("Toggle Table of Contents")
-        self._toc_btn.clicked.connect(lambda checked: self._toc_drawer.setVisible(checked))
-        tb_row1.addWidget(self._toc_btn)
+        def _style_compact_btn(b: QPushButton, min_w: int = 0) -> None:
+            b.setMinimumHeight(28)
+            b.setMaximumHeight(30)
+            if min_w > 0:
+                b.setMinimumWidth(min_w)
 
         for utility_name in ("Select", "Eraser"):
             btn = QPushButton(utility_name)
             btn.setCheckable(True)
             btn.setChecked(utility_name == "Select")
+            _style_compact_btn(btn)
             btn.clicked.connect(lambda _c=False, t=utility_name: self._select_tool(t))
             self._tool_buttons[utility_name] = btn
-            tb_row1.addWidget(btn)
+            tb.addWidget(btn)
 
-        tb_row1.addWidget(_make_vdiv())
+        tb.addWidget(_make_vdiv())
 
-        # Group 1 (Highlighter): Toggle + 5 Highlighter color swatches
-        hl_grp_lbl = QLabel("Highlighter:")
-        hl_grp_lbl.setObjectName("SecondaryLabel")
-        tb_row1.addWidget(hl_grp_lbl)
+        # Group 1: [Highlighter] toggle + 5 compact round swatches (18x18px)
         hl_btn = QPushButton("Highlighter")
         hl_btn.setObjectName("EbookHighlighterBtn")
         hl_btn.setCheckable(True)
+        _style_compact_btn(hl_btn)
         hl_btn.clicked.connect(lambda _c=False: self._select_tool("Highlight"))
         self._tool_buttons["Highlight"] = hl_btn
-        tb_row1.addWidget(hl_btn)
+        tb.addWidget(hl_btn)
 
         for idx, (cname, chex) in enumerate(HIGHLIGHT_COLORS):
             sw = QPushButton("")
             sw.setObjectName(f"EbookHlSwatch_{idx}")
             sw.setCheckable(True)
             sw.setChecked(idx == 0)
-            sw.setFixedSize(26, 26)
+            sw.setFixedSize(18, 18)
             sw.setToolTip(f"Highlight: {cname}")
             sw.setCursor(Qt.CursorShape.PointingHandCursor)
             sw.clicked.connect(lambda _c=False, c=chex, s_idx=idx: self._select_highlight_swatch(s_idx, c))
             self._hl_swatch_buttons.append(sw)
-            tb_row1.addWidget(sw)
+            tb.addWidget(sw)
 
-        tb_row1.addWidget(_make_vdiv())
+        tb.addWidget(_make_vdiv())
 
-        # Group 2 (Pen & Pencil): Pen + Pencil toggles + 5 Ink color swatches + width
-        ink_grp_lbl = QLabel("Pen & Pencil:")
-        ink_grp_lbl.setObjectName("SecondaryLabel")
-        tb_row1.addWidget(ink_grp_lbl)
+        # Group 2: [Pen] + [Pencil] toggles + 5 compact round ink swatches (18x18px) + thickness
         for tool_name in ("Pen", "Pencil"):
             btn = QPushButton(tool_name)
             btn.setCheckable(True)
+            _style_compact_btn(btn)
             btn.clicked.connect(lambda _c=False, t=tool_name: self._select_tool(t))
             self._tool_buttons[tool_name] = btn
-            tb_row1.addWidget(btn)
+            tb.addWidget(btn)
 
         for idx, (cname, chex) in enumerate(INK_COLORS):
             sw = QPushButton("")
             sw.setObjectName(f"EbookInkSwatch_{idx}")
             sw.setCheckable(True)
             sw.setChecked(idx == 0)
-            sw.setFixedSize(26, 26)
+            sw.setFixedSize(18, 18)
             sw.setToolTip(f"Ink Color: {cname}")
             sw.setCursor(Qt.CursorShape.PointingHandCursor)
             sw.clicked.connect(lambda _c=False, c=chex, s_idx=idx: self._select_ink_swatch(s_idx, c))
             self._ink_swatch_buttons.append(sw)
-            tb_row1.addWidget(sw)
+            tb.addWidget(sw)
 
         self._thickness_spin = QSpinBox()
         self._thickness_spin.setRange(1, 12)
         self._thickness_spin.setValue(3)
         self._thickness_spin.setPrefix("px ")
+        self._thickness_spin.setMinimumHeight(28)
+        self._thickness_spin.setMaximumHeight(30)
         self._thickness_spin.valueChanged.connect(lambda v: self._canvas.set_stroke_width(v))
-        tb_row1.addWidget(self._thickness_spin)
-        tb_row1.addStretch(1)
-        tb_outer.addLayout(tb_row1)
+        tb.addWidget(self._thickness_spin)
 
-        # Row 2: Comments group, Working Font Size selector, Icon-based Undo buttons, Dictionary lookup
-        tb_row2 = QHBoxLayout()
-        tb_row2.setSpacing(8)
+        tb.addWidget(_make_vdiv())
 
-        cmt_grp_lbl = QLabel("Comments:")
-        cmt_grp_lbl.setObjectName("SecondaryLabel")
-        tb_row2.addWidget(cmt_grp_lbl)
-        cmt_btn = QPushButton("Add Comment")
+        # Group 3: [Comment] + [Undo Highlight] + [Undo Markup] + quick dictionary box
+        cmt_btn = QPushButton("Comment")
         cmt_btn.setObjectName("EbookCommentBtn")
+        cmt_btn.setToolTip("Add sticky comment on page")
         cmt_btn.setCheckable(True)
+        _style_compact_btn(cmt_btn)
         cmt_btn.clicked.connect(lambda _c=False: self._select_tool("Comment"))
         self._tool_buttons["Comment"] = cmt_btn
-        tb_row2.addWidget(cmt_btn)
-
-        tb_row2.addWidget(_make_vdiv())
-
-        font_lbl = QLabel("Font Size:")
-        font_lbl.setObjectName("SecondaryLabel")
-        self._font_dec_btn = QPushButton("-")
-        self._font_dec_btn.setObjectName("EbookFontDecBtn")
-        self._font_dec_btn.setFixedWidth(34)
-        self._font_dec_btn.setToolTip("Decrease reading font size")
-        self._font_dec_btn.clicked.connect(lambda _c=False: self.adjust_font_size(-2))
-
-        self._font_size_lbl = QLabel(f"{self._font_size}px")
-        self._font_size_lbl.setObjectName("EbookFontSizeLabel")
-        self._font_size_lbl.setMinimumWidth(42)
-        self._font_size_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._font_inc_btn = QPushButton("+")
-        self._font_inc_btn.setObjectName("EbookFontIncBtn")
-        self._font_inc_btn.setFixedWidth(34)
-        self._font_inc_btn.setToolTip("Increase reading font size")
-        self._font_inc_btn.clicked.connect(lambda _c=False: self.adjust_font_size(2))
-
-        tb_row2.addWidget(font_lbl)
-        tb_row2.addWidget(self._font_dec_btn)
-        tb_row2.addWidget(self._font_size_lbl)
-        tb_row2.addWidget(self._font_inc_btn)
-
-        tb_row2.addWidget(_make_vdiv())
+        tb.addWidget(cmt_btn)
 
         self._undo_hl_btn = QPushButton("Undo Highlight")
         self._undo_hl_btn.setObjectName("EbookUndoHighlightBtn")
         self._undo_hl_btn.setToolTip("Undo last highlight")
-        self._undo_hl_btn.setMinimumWidth(142)
-        attach_themed_icon(self._undo_hl_btn, "undo")
+        _style_compact_btn(self._undo_hl_btn, min_w=126)
+        attach_themed_icon(self._undo_hl_btn, "undo", size=14)
         self._undo_hl_btn.clicked.connect(self.undo_last_highlight)
 
         self._undo_ann_btn = QPushButton("Undo Markup")
         self._undo_ann_btn.setObjectName("EbookUndoMarkupBtn")
         self._undo_ann_btn.setToolTip("Undo last pen, pencil, or comment markup")
-        self._undo_ann_btn.setMinimumWidth(134)
-        attach_themed_icon(self._undo_ann_btn, "undo")
+        _style_compact_btn(self._undo_ann_btn, min_w=118)
+        attach_themed_icon(self._undo_ann_btn, "undo", size=14)
         self._undo_ann_btn.clicked.connect(self.undo_last_annotation)
 
-        tb_row2.addWidget(self._undo_hl_btn)
-        tb_row2.addWidget(self._undo_ann_btn)
-        tb_row2.addStretch(1)
+        tb.addWidget(self._undo_hl_btn)
+        tb.addWidget(self._undo_ann_btn)
 
-        # Quick Dictionary lookup box
         self._dict_input = QLineEdit()
         self._dict_input.setObjectName("EbookDictSearchInput")
         self._dict_input.setPlaceholderText("Define word...")
-        self._dict_input.setFixedWidth(150)
+        self._dict_input.setFixedWidth(115)
+        self._dict_input.setMinimumHeight(28)
+        self._dict_input.setMaximumHeight(30)
         self._dict_input.returnPressed.connect(lambda: self.lookup_word(self._dict_input.text()))
-        tb_row2.addWidget(self._dict_input)
-        tb_outer.addLayout(tb_row2)
+        tb.addWidget(self._dict_input)
 
-        self._refresh_swatch_styles()
-        root.addWidget(toolbar)
+        tb.addWidget(_make_vdiv())
+        tb.addStretch(1)
 
-        # Page navigation & Bookmark bar
-        nav_bar = QHBoxLayout()
-        self._book_title_lbl = QLabel(self._current_title)
-        self._book_title_lbl.setObjectName("SecondaryLabel")
+        # Group 4 (Right side): [Bookmark] + [< Prev] + Page X / Y + [Next >]
+        self._bookmark_btn = QPushButton("☆ Bookmark")
+        self._bookmark_btn.setObjectName("EbookBookmarkBtn")
+        self._bookmark_btn.setCheckable(True)
+        _style_compact_btn(self._bookmark_btn)
+        self._bookmark_btn.clicked.connect(self.toggle_bookmark)
 
-        prev_btn = QPushButton("< Prev")
-        prev_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page - 1))
-        next_btn = QPushButton("Next >")
-        next_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page + 1))
+        self._prev_btn = QPushButton("< Prev")
+        self._prev_btn.setObjectName("EbookPrevPageBtn")
+        _style_compact_btn(self._prev_btn)
+        self._prev_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page - 1))
+
+        page_lbl = QLabel("Page")
+        page_lbl.setObjectName("MutedLabel")
 
         self._page_spin = QSpinBox()
+        self._page_spin.setObjectName("EbookPageSpin")
         self._page_spin.setMinimum(1)
         self._page_spin.setMaximum(1)
+        self._page_spin.setMinimumHeight(28)
+        self._page_spin.setMaximumHeight(30)
         self._page_spin.valueChanged.connect(lambda v: self.go_to_page(v - 1))
+
         self._page_count_lbl = QLabel("/ 1")
         self._page_count_lbl.setObjectName("MutedLabel")
 
-        self._bookmark_btn = QPushButton("☆ Bookmark")
-        self._bookmark_btn.clicked.connect(self.toggle_bookmark)
-        self._bookmark_combo = QComboBox()
-        self._bookmark_combo.setMinimumWidth(130)
-        self._bookmark_combo.activated.connect(self._jump_to_selected_bookmark)
+        self._next_btn = QPushButton("Next >")
+        self._next_btn.setObjectName("EbookNextPageBtn")
+        _style_compact_btn(self._next_btn)
+        self._next_btn.clicked.connect(lambda _c=False: self.go_to_page(self._current_page + 1))
 
-        nav_bar.addWidget(self._book_title_lbl, 1)
-        nav_bar.addWidget(self._bookmark_btn)
-        nav_bar.addWidget(self._bookmark_combo)
-        nav_bar.addSpacing(12)
-        nav_bar.addWidget(prev_btn)
-        nav_bar.addWidget(self._page_spin)
-        nav_bar.addWidget(self._page_count_lbl)
-        nav_bar.addWidget(next_btn)
-        root.addLayout(nav_bar)
+        tb.addWidget(self._bookmark_btn)
+        tb.addWidget(self._prev_btn)
+        tb.addWidget(page_lbl)
+        tb.addWidget(self._page_spin)
+        tb.addWidget(self._page_count_lbl)
+        tb.addWidget(self._next_btn)
 
-        # Collapsible TOC Drawer + Scrollable Page Canvas
+        self._toolbar_scroll.setWidget(self._toolbar_bar)
+        tf_layout.addWidget(self._toolbar_scroll)
+        root.addWidget(toolbar_frame)
+
+        # Collapsible TOC Drawer (also holds book title & bookmark jump list) + Scrollable Page Canvas
         self._content_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self._toc_drawer = QFrame()
@@ -940,14 +966,25 @@ class EbookReaderModule(BaseModuleScreen):
         toc_layout = QVBoxLayout(self._toc_drawer)
         toc_layout.setContentsMargins(10, 10, 10, 10)
         toc_layout.setSpacing(6)
+        self._book_title_lbl = QLabel(self._current_title)
+        self._book_title_lbl.setObjectName("SecondaryLabel")
+        self._book_title_lbl.setWordWrap(True)
+        toc_layout.addWidget(self._book_title_lbl)
+
+        self._bookmark_combo = QComboBox()
+        self._bookmark_combo.activated.connect(self._jump_to_selected_bookmark)
+        toc_layout.addWidget(self._bookmark_combo)
+
         toc_hdr = QLabel("Table of Contents")
-        toc_hdr.setObjectName("SecondaryLabel")
+        toc_hdr.setObjectName("MutedLabel")
         toc_layout.addWidget(toc_hdr)
         self._toc_list = QListWidget()
         self._toc_list.setObjectName("EbookTocList")
         self._toc_list.itemClicked.connect(self._on_toc_item_clicked)
         toc_layout.addWidget(self._toc_list, 1)
         self._content_splitter.addWidget(self._toc_drawer)
+
+        self._refresh_swatch_styles()
 
         self._scroll_area = QScrollArea()
         self._scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -976,17 +1013,27 @@ class EbookReaderModule(BaseModuleScreen):
         for idx, (_name, chex) in enumerate(HIGHLIGHT_COLORS):
             if idx < len(self._hl_swatch_buttons):
                 sw = self._hl_swatch_buttons[idx]
-                ring = f"2.5px solid {active_col}" if sw.isChecked() else f"1.5px solid {border_col}"
+                ring = f"2px solid {active_col}" if sw.isChecked() else f"2px solid {border_col}"
                 sw.setStyleSheet(
-                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 6px; padding: 0px; min-height: 24px; }}"
+                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 9px; "
+                    f"padding: 0px; min-height: 14px; max-height: 14px; min-width: 14px; max-width: 14px; }}"
                 )
         for idx, (_name, chex) in enumerate(INK_COLORS):
             if idx < len(self._ink_swatch_buttons):
                 sw = self._ink_swatch_buttons[idx]
-                ring = f"2.5px solid {active_col}" if sw.isChecked() else f"1.5px solid {border_col}"
+                ring = f"2px solid {active_col}" if sw.isChecked() else f"2px solid {border_col}"
                 sw.setStyleSheet(
-                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 13px; padding: 0px; min-height: 24px; }}"
+                    f"QPushButton {{ background-color: {chex}; border: {ring}; border-radius: 9px; "
+                    f"padding: 0px; min-height: 14px; max-height: 14px; min-width: 14px; max-width: 14px; }}"
                 )
+        if hasattr(self, "_toolbar_bar"):
+            self._toolbar_bar.setStyleSheet(
+                f"""
+                QFrame#EbookToolbarDivider {{ background-color: {self._last_palette.border}; border: none; }}
+                QPushButton {{ min-height: 28px; padding: 3px 9px; }}
+                QPushButton#EbookUndoHighlightBtn, QPushButton#EbookUndoMarkupBtn {{ padding: 3px 10px; }}
+                """
+            )
 
     def _select_highlight_swatch(self, selected_idx: int, hex_color: str) -> None:
         for idx, sw in enumerate(self._hl_swatch_buttons):
@@ -1439,7 +1486,10 @@ class EbookReaderModule(BaseModuleScreen):
 
     def _update_bookmark_ui(self) -> None:
         is_bm = self._current_page in self._bookmarks
+        self._bookmark_btn.blockSignals(True)
+        self._bookmark_btn.setChecked(is_bm)
         self._bookmark_btn.setText("★ Bookmarked" if is_bm else "☆ Bookmark")
+        self._bookmark_btn.blockSignals(False)
         self._bookmark_combo.blockSignals(True)
         self._bookmark_combo.clear()
         self._bookmark_combo.addItem(f"Bookmarks ({len(self._bookmarks)})", userData=-1)
