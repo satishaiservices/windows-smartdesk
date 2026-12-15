@@ -109,6 +109,9 @@ class ChildScreenContainer(QWidget):
             for mode_ctrl in module.create_reading_mode_controls():
                 bar_layout.addWidget(mode_ctrl)
 
+        for right_ctrl in module.create_right_bar_controls():
+            bar_layout.addWidget(right_ctrl)
+
         self.mode_toggle = ModeSegmentedToggle(initial_mode=theme_manager.mode)
         self.mode_toggle.mode_selected.connect(theme_manager.set_mode)
         bar_layout.addWidget(self.mode_toggle)

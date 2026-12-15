@@ -26,19 +26,26 @@ from modules.calculator_module import (
     safe_eval_expression,
 )
 from modules.radio_module import (
+    EQ_BAND_LABELS,
+    EQ_PRESETS,
     MAX_RECONNECT_ATTEMPTS,
     RADIO_BROWSER_MIRRORS,
+    AudioEqualizerProcessor,
     FavoriteStarDelegate,
     OnlineRadioModule,
     PlayButtonDelegate,
     RadioBrowserClient,
     RadioStation,
+    build_ffmpeg_eq_filter,
     validate_stream_url,
 )
 from modules.recorder_module import (
     SoundRecorderModule,
     apply_highpass_noise_filter,
     convert_audio_file,
+    decode_to_temp_wav,
+    estimate_mb_per_min,
+    format_storage_rate_label,
     generate_next_recording_stem,
 )
 
@@ -363,7 +370,7 @@ def test_sound_recorder_qaudiosource_fallback_converter_save_as_and_table_filter
 
         assert custom_dst.exists()
         assert rec._recordings_table.rowCount() >= 1
-        assert rec._recordings_table.columnCount() == 5
+        assert rec._recordings_table.columnCount() == 6
         assert rec._recordings_table.item(0, 0).text() == "custom_out.ogg"
         assert rec._recordings_table.item(0, 1).text() == "OGG"
 
@@ -372,6 +379,175 @@ def test_sound_recorder_qaudiosource_fallback_converter_save_as_and_table_filter
         assert rec._recordings_table.rowCount() == 0
         rec._lib_search_input.setText("custom_out")
         assert rec._recordings_table.rowCount() == 1
+    finally:
+        rec.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db.flush_and_close()
+
+
+def test_radio_top_bar_equalizer_presets_dsp_and_persistence(qapp, tmp_path: Path) -> None:  # noqa: ANN001
+    from core.app_shell import SmartDeskWindow
+
+    assert len(EQ_PRESETS) == 10
+    assert len(EQ_BAND_LABELS) == 10
+    expected_presets = [
+        "Flat",
+        "Classical",
+        "Club / Dance",
+        "Bass Boost",
+        "Bass & Treble",
+        "Vocal / Podcast",
+        "Pop",
+        "Rock",
+        "Jazz",
+        "Soft / Acoustic",
+    ]
+    assert list(EQ_PRESETS.keys()) == expected_presets
+
+    # Verify DSP biquad filtering actually boosts 60Hz signal with Bass Boost
+    t = np.linspace(0, 0.2, int(44100 * 0.2), endpoint=False)
+    low_tone = (0.25 * np.sin(2 * np.pi * 62.0 * t)).astype(np.float32)
+    dsp = AudioEqualizerProcessor(sample_rate=44100.0)
+    dsp.configure(True, 0.0, EQ_PRESETS["Flat"])
+    flat_out = dsp.process_mono(low_tone)
+    dsp.configure(True, 0.0, EQ_PRESETS["Bass Boost"])
+    boost_out = dsp.process_mono(low_tone)
+    assert float(np.sqrt(np.mean(boost_out ** 2))) > float(np.sqrt(np.mean(flat_out ** 2))) * 1.4
+
+    # Verify FFmpeg filter string builder & bypass
+    assert build_ffmpeg_eq_filter(False, 3.0, EQ_PRESETS["Rock"]) == ""
+    flt = build_ffmpeg_eq_filter(True, 2.0, EQ_PRESETS["Bass Boost"])
+    assert "volume=+2.0dB" in flt and "equalizer=f=31:" in flt
+
+    # Verify Top Bar placement immediately left of [Day | Night | Auto]
+    db_file = tmp_path / "radio_eq.db"
+    db1 = DatabaseManager(db_file)
+    win = SmartDeskWindow(db=db1, enable_multimedia=False, auto_fetch=False)
+    try:
+        win.open_module("radio")
+        rc = win._child_containers["radio"]
+        bar_layout = rc.top_bar.layout()
+        widgets = [bar_layout.itemAt(i).widget() for i in range(bar_layout.count()) if bar_layout.itemAt(i).widget() is not None]
+        eq_idx = next(i for i, w in enumerate(widgets) if w.objectName() == "RadioEqualizerButton")
+        mode_idx = next(i for i, w in enumerate(widgets) if w is rc.mode_toggle)
+        assert eq_idx == mode_idx - 1
+
+        radio = win.modules["radio"]
+        radio.open_equalizer_dialog()
+        assert radio._eq_dialog is not None and not radio._eq_dialog.isHidden()
+        radio._eq_dialog.preset_combo.setCurrentText("Bass Boost")
+        radio._eq_dialog.preamp_slider.setValue(3)
+        QThreadPool.globalInstance().waitForDone(2000)
+        qapp.processEvents()
+    finally:
+        win.perform_master_shutdown()
+
+    # Reopen and verify EQ state persisted in SQLite
+    db2 = DatabaseManager(db_file)
+    radio2 = OnlineRadioModule(db2, enable_multimedia=False, auto_fetch=False)
+    try:
+        assert radio2._eq_preset == "Bass Boost"
+        assert radio2._eq_preamp == 3.0
+        assert radio2._eq_bands == EQ_PRESETS["Bass Boost"]
+    finally:
+        radio2.shutdown()
+        QThreadPool.globalInstance().waitForDone(2000)
+        db2.flush_and_close()
+
+
+def test_sound_recorder_playback_fallback_timer_reset_rates_and_fonts(
+    qapp, tmp_path: Path, monkeypatch  # noqa: ANN001
+) -> None:
+    _ = qapp
+    monkeypatch.setattr("modules.recorder_module.RECORDINGS_DIR", tmp_path / "rec_out")
+    # Format memory rates & dynamic scaling with bitrate
+    assert abs(estimate_mb_per_min("ogg", "128k") - 0.17) < 1e-6
+    assert abs(estimate_mb_per_min("m4a", "128k") - 0.48) < 1e-6
+    assert abs(estimate_mb_per_min("mp3", "128k") - 0.96) < 1e-6
+    assert abs(estimate_mb_per_min("wav", "128k") - 10.1) < 1e-6
+    assert "0.17 MB/min" in format_storage_rate_label("ogg", "128k")
+    assert estimate_mb_per_min("mp3", "320k") > estimate_mb_per_min("mp3", "128k")
+
+    # Test ffmpeg WAV fallback decoder across .ogg, .m4a, .mp3
+    src_wav = tmp_path / "seed.wav"
+    t = np.linspace(0, 0.25, int(48000 * 0.25), endpoint=False)
+    tone = (0.3 * np.sin(2 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+    with wave.open(str(src_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(tone.tobytes())
+
+    ogg_file = convert_audio_file(src_wav, tmp_path / "rec_test.ogg", "ogg", bitrate="128k")
+    decoded_wav = decode_to_temp_wav(ogg_file)
+    try:
+        assert decoded_wav.exists() and decoded_wav.stat().st_size > 1000
+    finally:
+        decoded_wav.unlink(missing_ok=True)
+
+    db = DatabaseManager(tmp_path / "rec_full.db")
+    rec = SoundRecorderModule(db, enable_multimedia=False)
+    try:
+        rec.create_action_controls()
+        # Advance mode format dropdown dynamically updates MB/min rates on bitrate change
+        rec.set_recorder_mode("Advance")
+        combo_texts_128 = [rec._format_combo.itemText(i) for i in range(rec._format_combo.count())]
+        assert any(".ogg (Opus)" in txt and "0.17 MB/min" in txt for txt in combo_texts_128)
+        assert any(".wav (PCM)" in txt and "10.1 MB/min" in txt for txt in combo_texts_128)
+        rec._bitrate_combo.setCurrentText("320k")
+        combo_texts_320 = [rec._format_combo.itemText(i) for i in range(rec._format_combo.count())]
+        assert combo_texts_320[0] != combo_texts_128[0]
+
+        # Timer resets to 00:00:00 and waveform resets after Stop & Save
+        rec.set_recorder_mode("Basic")
+        rec._is_recording = True
+        rec._elapsed_seconds = 12
+        rec._timer_label.setText("00:00:12")
+        rec._waveform.push_amplitude(0.85)
+        rec.stop_recording()
+        QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert rec._timer_label.text() == "00:00:00"
+        assert all(v <= 0.03 for v in rec._waveform._bars)
+        assert "OGG Opus" in rec._storage_rate_lbl.text()
+
+        # Font Size control changes readable Segoe UI / Consolas sizes & persists
+        rec._font_size_combo.setCurrentText("Large")
+        assert rec._timer_label.font().pixelSize() == 34
+        assert "Consolas" in rec._timer_label.font().family()
+        assert "Segoe UI" in rec.font().family()
+        QThreadPool.globalInstance().waitForDone(2000)
+        assert db.get_setting("recorder_font_size") == "Large"
+
+        # Inline playback with mock QMediaPlayer triggers FFmpeg temp-WAV decode for .ogg cleanly
+        class _FakePlayer:
+            def __init__(self) -> None:
+                self.sources: list[str] = []
+                self.state = 0
+
+            def playbackState(self) -> int:
+                return self.state
+
+            def setSource(self, url) -> None:  # noqa: ANN001
+                self.sources.append(url.toLocalFile())
+
+            def play(self) -> None:
+                self.state = 1
+
+            def pause(self) -> None:
+                self.state = 2
+
+            def stop(self) -> None:
+                self.state = 0
+
+        fake_player = _FakePlayer()
+        rec._player = fake_player
+        rec.play_recording_data({"file_path": str(ogg_file)})
+        QThreadPool.globalInstance().waitForDone(5000)
+        qapp.processEvents()
+        assert fake_player.sources and fake_player.sources[-1].endswith(".wav")
+        rec.stop_library_playback()
+        assert rec._playing_raw_path is None
     finally:
         rec.shutdown()
         QThreadPool.globalInstance().waitForDone(2000)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import socket
 import ssl
+import subprocess
 import threading
 import urllib.parse
 import urllib.request
@@ -14,6 +16,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 import certifi
+import imageio_ffmpeg
+import numpy as np
 from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
@@ -27,7 +31,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -45,16 +51,33 @@ from PySide6.QtWidgets import (
 
 from core.database import DatabaseManager
 from core.security import create_secure_ssl_context, enforce_https_url
-from core.theme_manager import ThemePalette, attach_themed_icon
+from core.theme_manager import (
+    THEMES,
+    DEFAULT_THEME_NAME,
+    ThemePalette,
+    _construct_qpalette,
+    _construct_stylesheet,
+    attach_themed_icon,
+    recolor_widget_icons,
+)
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
 try:
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimedia import (
+        QAudioFormat,
+        QAudioOutput,
+        QAudioSink,
+        QMediaDevices,
+        QMediaPlayer,
+    )
 
     HAS_MULTIMEDIA = True
 except Exception:  # noqa: BLE001
+    QAudioFormat = None  # type: ignore[assignment]
     QAudioOutput = None  # type: ignore[assignment]
+    QAudioSink = None  # type: ignore[assignment]
+    QMediaDevices = None  # type: ignore[assignment]
     QMediaPlayer = None  # type: ignore[assignment]
     HAS_MULTIMEDIA = False
 
@@ -87,6 +110,307 @@ SLEEP_TIMER_OPTIONS: list[tuple[str, int]] = [
     ("45m", 45 * 60),
     ("60m", 60 * 60),
 ]
+
+EQ_BAND_FREQS: tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+EQ_BAND_LABELS: tuple[str, ...] = (
+    "31Hz",
+    "62Hz",
+    "125Hz",
+    "250Hz",
+    "500Hz",
+    "1kHz",
+    "2kHz",
+    "4kHz",
+    "8kHz",
+    "16kHz",
+)
+EQ_PRESETS: dict[str, list[float]] = {
+    "Flat": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "Classical": [4.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0],
+    "Club / Dance": [4.0, 6.0, 4.0, 1.0, 0.0, 2.0, 4.0, 3.0, 2.0, 1.0],
+    "Bass Boost": [8.0, 7.0, 5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "Bass & Treble": [6.0, 5.0, 3.0, 0.0, -2.0, -2.0, 0.0, 3.0, 5.0, 6.0],
+    "Vocal / Podcast": [-3.0, -2.0, -1.0, 2.0, 5.0, 6.0, 4.0, 2.0, 0.0, -1.0],
+    "Pop": [-1.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, 1.0, 2.0, 3.0],
+    "Rock": [5.0, 4.0, 2.0, 0.0, -1.0, 1.0, 3.0, 4.0, 5.0, 5.0],
+    "Jazz": [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0],
+    "Soft / Acoustic": [2.0, 2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0, 1.0],
+}
+
+
+def design_peaking_biquad(
+    freq_hz: float,
+    gain_db: float,
+    sample_rate: float = 44100.0,
+    q: float = 1.41,
+) -> tuple[float, float, float, float, float]:
+    """Compute normalized RBJ peaking EQ biquad coefficients (b0, b1, b2, a1, a2)."""
+    if abs(gain_db) < 0.05:
+        return (1.0, 0.0, 0.0, 0.0, 0.0)
+    freq_clamped = max(10.0, min(freq_hz, sample_rate * 0.45))
+    a_amp = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * freq_clamped / sample_rate
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q)
+
+    b0 = 1.0 + alpha * a_amp
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a_amp
+    a0 = 1.0 + alpha / a_amp
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a_amp
+    return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+
+
+def build_ffmpeg_eq_filter(
+    enabled: bool,
+    preamp_db: float,
+    band_gains: list[float],
+) -> str:
+    """Build an FFmpeg libavfilter 10-band biquad EQ + preamp filtergraph string."""
+    if not enabled:
+        return ""
+    filters: list[str] = []
+    if abs(preamp_db) >= 0.1:
+        filters.append(f"volume={preamp_db:+.1f}dB")
+    for freq, gain in zip(EQ_BAND_FREQS, band_gains):
+        g = max(-12.0, min(12.0, float(gain)))
+        if abs(g) >= 0.1:
+            filters.append(f"equalizer=f={freq}:t=q:w=1.41:g={g:+.1f}")
+    return ",".join(filters)
+
+
+class AudioEqualizerProcessor:
+    """10-band cascaded RBJ peaking EQ DSP processor with preamp headroom."""
+
+    def __init__(self, sample_rate: float = 44100.0) -> None:
+        self._sample_rate = float(sample_rate)
+        self._lock = threading.Lock()
+        self._enabled = True
+        self._preamp_db = 0.0
+        self._bands: list[float] = [0.0] * len(EQ_BAND_FREQS)
+        self._coeffs: list[tuple[float, float, float, float, float]] = [
+            (1.0, 0.0, 0.0, 0.0, 0.0) for _ in EQ_BAND_FREQS
+        ]
+        self._states: list[list[float]] = [[0.0, 0.0] for _ in EQ_BAND_FREQS]
+
+    def configure(self, enabled: bool, preamp_db: float, bands: list[float]) -> None:
+        clamped = [max(-12.0, min(12.0, float(g))) for g in bands[: len(EQ_BAND_FREQS)]]
+        while len(clamped) < len(EQ_BAND_FREQS):
+            clamped.append(0.0)
+        coeffs = [
+            design_peaking_biquad(freq, gain, self._sample_rate)
+            for freq, gain in zip(EQ_BAND_FREQS, clamped)
+        ]
+        with self._lock:
+            self._enabled = bool(enabled)
+            self._preamp_db = max(-12.0, min(12.0, float(preamp_db)))
+            self._bands = clamped
+            self._coeffs = coeffs
+
+    def process_mono(self, samples: np.ndarray) -> np.ndarray:
+        """Filter mono float32 samples through active preamp and 10 peaking EQ biquads."""
+        if samples.size == 0:
+            return samples
+        with self._lock:
+            enabled = self._enabled
+            preamp = 10.0 ** (self._preamp_db / 20.0)
+            coeffs = list(self._coeffs)
+            states = self._states
+            if not enabled:
+                return samples.astype(np.float32, copy=True)
+
+            arr = samples.astype(np.float32, copy=True) * float(preamp)
+            for idx, (b0, b1, b2, a1, a2) in enumerate(coeffs):
+                if b0 == 1.0 and b1 == 0.0 and b2 == 0.0 and a1 == 0.0 and a2 == 0.0:
+                    continue
+                z1, z2 = states[idx]
+                for i in range(arr.shape[0]):
+                    x = float(arr[i])
+                    y = b0 * x + z1
+                    z1 = b1 * x - a1 * y + z2
+                    z2 = b2 * x - a2 * y
+                    arr[i] = y
+                states[idx][0] = z1
+                states[idx][1] = z2
+            return np.clip(arr, -1.0, 1.0)
+
+
+class RadioEqualizerDialog(QDialog):
+    """Theme-aware 10-band Equalizer dialog with Preamp and 10 presets."""
+
+    def __init__(
+        self,
+        radio_module: "OnlineRadioModule",
+        palette: ThemePalette | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._radio = radio_module
+        self.setWindowTitle("Online Radio — 10-Band Equalizer")
+        self.setMinimumWidth(680)
+        self.setMinimumHeight(390)
+        self._band_sliders: list[QSlider] = []
+        self._band_val_labels: list[QLabel] = []
+        self._build_ui()
+        self.sync_from_state()
+        self.apply_theme(palette or THEMES[DEFAULT_THEME_NAME].day)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(14)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+
+        self.enabled_chk = QCheckBox("Enable Equalizer")
+        self.enabled_chk.setObjectName("EqEnableCheckbox")
+        self.enabled_chk.toggled.connect(self._on_enable_toggled)
+
+        preset_lbl = QLabel("Preset:")
+        preset_lbl.setObjectName("SecondaryLabel")
+        self.preset_combo = QComboBox()
+        self.preset_combo.setObjectName("EqPresetCombo")
+        self.preset_combo.addItems(list(EQ_PRESETS.keys()) + ["Custom"])
+        self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
+
+        reset_btn = QPushButton("Reset Flat")
+        reset_btn.setObjectName("EqResetBtn")
+        attach_themed_icon(reset_btn, "refresh")
+        reset_btn.clicked.connect(lambda _c=False: self.preset_combo.setCurrentText("Flat"))
+
+        top_row.addWidget(self.enabled_chk)
+        top_row.addStretch(1)
+        top_row.addWidget(preset_lbl)
+        top_row.addWidget(self.preset_combo)
+        top_row.addWidget(reset_btn)
+        root.addLayout(top_row)
+
+        # Preamp bar
+        preamp_card = QFrame()
+        preamp_card.setObjectName("PanelSurface")
+        pa_row = QHBoxLayout(preamp_card)
+        pa_row.setContentsMargins(14, 10, 14, 10)
+        pa_row.setSpacing(10)
+
+        pa_lbl = QLabel("Preamp:")
+        pa_lbl.setObjectName("SecondaryLabel")
+        self.preamp_slider = QSlider(Qt.Orientation.Horizontal)
+        self.preamp_slider.setObjectName("EqPreampSlider")
+        self.preamp_slider.setRange(-12, 12)
+        self.preamp_slider.valueChanged.connect(self._on_preamp_changed)
+        self.preamp_val_lbl = QLabel("0 dB")
+        self.preamp_val_lbl.setFixedWidth(56)
+        self.preamp_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        pa_row.addWidget(pa_lbl)
+        pa_row.addWidget(self.preamp_slider, 1)
+        pa_row.addWidget(self.preamp_val_lbl)
+        root.addWidget(preamp_card)
+
+        # 10 frequency band vertical sliders
+        bands_card = QFrame()
+        bands_card.setObjectName("PanelSurface")
+        bands_layout = QHBoxLayout(bands_card)
+        bands_layout.setContentsMargins(14, 14, 14, 14)
+        bands_layout.setSpacing(8)
+
+        for idx, label_txt in enumerate(EQ_BAND_LABELS):
+            col = QVBoxLayout()
+            col.setSpacing(6)
+
+            val_lbl = QLabel("0 dB")
+            val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            val_lbl.setObjectName("MutedLabel")
+
+            slider = QSlider(Qt.Orientation.Vertical)
+            slider.setObjectName(f"EqBandSlider_{idx}")
+            slider.setRange(-12, 12)
+            slider.setTickPosition(QSlider.TickPosition.TicksBothSides)
+            slider.setTickInterval(3)
+            slider.setMinimumHeight(140)
+            slider.valueChanged.connect(lambda val, b_idx=idx: self._on_band_changed(b_idx, val))
+
+            freq_lbl = QLabel(label_txt)
+            freq_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            freq_lbl.setObjectName("SecondaryLabel")
+
+            col.addWidget(val_lbl)
+            col.addWidget(slider, 1, alignment=Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(freq_lbl)
+            bands_layout.addLayout(col, 1)
+
+            self._band_sliders.append(slider)
+            self._band_val_labels.append(val_lbl)
+
+        root.addWidget(bands_card, 1)
+
+        footer = QHBoxLayout()
+        self._dsp_lbl = QLabel("Real-time 10-band EQ DSP active")
+        self._dsp_lbl.setObjectName("MutedLabel")
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("AccentButton")
+        close_btn.clicked.connect(self.hide)
+        footer.addWidget(self._dsp_lbl, 1)
+        footer.addWidget(close_btn)
+        root.addLayout(footer)
+
+    def sync_from_state(self) -> None:
+        self.enabled_chk.blockSignals(True)
+        self.enabled_chk.setChecked(self._radio._eq_enabled)
+        self.enabled_chk.blockSignals(False)
+
+        self.preset_combo.blockSignals(True)
+        if self.preset_combo.findText(self._radio._eq_preset) >= 0:
+            self.preset_combo.setCurrentText(self._radio._eq_preset)
+        else:
+            self.preset_combo.setCurrentText("Custom")
+        self.preset_combo.blockSignals(False)
+
+        self.preamp_slider.blockSignals(True)
+        self.preamp_slider.setValue(int(round(self._radio._eq_preamp)))
+        self.preamp_slider.blockSignals(False)
+        self.preamp_val_lbl.setText(f"{int(round(self._radio._eq_preamp)):+d} dB")
+
+        for idx, slider in enumerate(self._band_sliders):
+            val = int(round(self._radio._eq_bands[idx]))
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.blockSignals(False)
+            self._band_val_labels[idx].setText(f"{val:+d} dB")
+
+        self._dsp_lbl.setText(
+            f"EQ Active ({self._radio._eq_preset})" if self._radio._eq_enabled else "EQ Bypassed"
+        )
+
+    def _on_enable_toggled(self, checked: bool) -> None:
+        self._radio.set_eq_enabled(checked)
+        self._dsp_lbl.setText(f"EQ Active ({self._radio._eq_preset})" if checked else "EQ Bypassed")
+
+    def _on_preset_changed(self, preset_name: str) -> None:
+        if preset_name in EQ_PRESETS:
+            self._radio.apply_eq_preset(preset_name)
+            self.sync_from_state()
+
+    def _on_preamp_changed(self, val: int) -> None:
+        self.preamp_val_lbl.setText(f"{val:+d} dB")
+        self._radio.set_eq_preamp(float(val))
+
+    def _on_band_changed(self, idx: int, val: int) -> None:
+        self._band_val_labels[idx].setText(f"{val:+d} dB")
+        self._radio.set_eq_band(idx, float(val))
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.setCurrentText("Custom")
+        self.preset_combo.blockSignals(False)
+        self._dsp_lbl.setText("EQ Active (Custom)" if self._radio._eq_enabled else "EQ Bypassed")
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self.setPalette(_construct_qpalette(palette))
+        qss = _construct_stylesheet(palette)
+        if self.styleSheet() != qss:
+            self.setStyleSheet(qss)
+        recolor_widget_icons(self, palette)
 
 
 @dataclass(frozen=True)
@@ -446,8 +770,48 @@ class OnlineRadioModule(BaseModuleScreen):
         self._reconnect_attempts = 0
         self._sleep_remaining_secs = 0
 
+        # 10-Band Equalizer State (loaded from SQLite)
+        self._eq_enabled = (self.db.get_setting("radio_eq_enabled", "1") or "1") == "1"
+        saved_preset = self.db.get_setting("radio_eq_preset", "Flat") or "Flat"
+        self._eq_preset = saved_preset if saved_preset in (*EQ_PRESETS.keys(), "Custom") else "Flat"
+        try:
+            self._eq_preamp = float(self.db.get_setting("radio_eq_preamp", "0") or 0.0)
+        except ValueError:
+            self._eq_preamp = 0.0
+        try:
+            raw_bands = json.loads(self.db.get_setting("radio_eq_bands", "") or "[]")
+            self._eq_bands = (
+                [max(-12.0, min(12.0, float(x))) for x in raw_bands[:10]]
+                if isinstance(raw_bands, list) and len(raw_bands) == 10
+                else list(EQ_PRESETS.get(self._eq_preset, EQ_PRESETS["Flat"]))
+            )
+        except (json.JSONDecodeError, ValueError, TypeError):
+            self._eq_bands = list(EQ_PRESETS["Flat"])
+
+        self.eq_processor = AudioEqualizerProcessor()
+        self.eq_processor.configure(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        self._eq_dialog: RadioEqualizerDialog | None = None
+        self._eq_top_btn: QPushButton | None = None
+        self._last_palette: ThemePalette = THEMES[DEFAULT_THEME_NAME].day
+
+        self._eq_proc: subprocess.Popen | None = None
+        self._eq_sink = None
+        self._eq_io = None
+        self._eq_pcm_queue: list[bytes] = []
+        self._eq_pcm_lock = threading.Lock()
+        self._eq_pump_timer = QTimer(self)
+        self._eq_pump_timer.setInterval(20)
+        self._eq_pump_timer.timeout.connect(self._drain_eq_pcm_to_sink)
+        self._eq_stop_event = threading.Event()
+        self._eq_stream_gen = 0
+        self._eq_apply_timer = QTimer(self)
+        self._eq_apply_timer.setSingleShot(True)
+        self._eq_apply_timer.setInterval(220)
+        self._eq_apply_timer.timeout.connect(self._refresh_live_eq_chain)
+
         self._player = None
         self._audio_output = None
+        self._enable_multimedia = enable_multimedia
         if enable_multimedia and HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
             try:
                 self._audio_output = QAudioOutput(self)
@@ -723,6 +1087,74 @@ class OnlineRadioModule(BaseModuleScreen):
         refresh_btn.clicked.connect(self.refresh_stations)
         return [refresh_btn]
 
+    def create_right_bar_controls(self) -> list[QWidget]:
+        """Place Equalizer button immediately left of [Day | Night | Auto]."""
+        self._eq_top_btn = QPushButton("Equalizer")
+        self._eq_top_btn.setObjectName("RadioEqualizerButton")
+        self._eq_top_btn.setToolTip("Open 10-Band Audio Equalizer")
+        self._eq_top_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        attach_themed_icon(self._eq_top_btn, "equalizer")
+        self._eq_top_btn.clicked.connect(self.open_equalizer_dialog)
+        return [self._eq_top_btn]
+
+    def open_equalizer_dialog(self) -> None:
+        if self._eq_dialog is None:
+            self._eq_dialog = RadioEqualizerDialog(self, palette=self._last_palette, parent=self)
+        else:
+            self._eq_dialog.apply_theme(self._last_palette)
+            self._eq_dialog.sync_from_state()
+        self._eq_dialog.show()
+        self._eq_dialog.raise_()
+        self._eq_dialog.activateWindow()
+
+    def set_eq_enabled(self, enabled: bool) -> None:
+        self._eq_enabled = bool(enabled)
+        self.eq_processor.configure(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        self._persist_eq_settings()
+        self._eq_apply_timer.start()
+
+    def apply_eq_preset(self, preset_name: str) -> None:
+        if preset_name not in EQ_PRESETS:
+            return
+        self._eq_preset = preset_name
+        self._eq_bands = list(EQ_PRESETS[preset_name])
+        self.eq_processor.configure(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        self._persist_eq_settings()
+        self._eq_apply_timer.start()
+
+    def set_eq_preamp(self, preamp_db: float) -> None:
+        self._eq_preamp = max(-12.0, min(12.0, float(preamp_db)))
+        self.eq_processor.configure(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        self._persist_eq_settings()
+        self._eq_apply_timer.start()
+
+    def set_eq_band(self, band_idx: int, gain_db: float) -> None:
+        if not (0 <= band_idx < len(EQ_BAND_FREQS)):
+            return
+        self._eq_preset = "Custom"
+        self._eq_bands[band_idx] = max(-12.0, min(12.0, float(gain_db)))
+        self.eq_processor.configure(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        self._persist_eq_settings()
+        self._eq_apply_timer.start()
+
+    def _persist_eq_settings(self) -> None:
+        en = "1" if self._eq_enabled else "0"
+        preset = self._eq_preset
+        preamp = f"{self._eq_preamp:.1f}"
+        bands_json = json.dumps(self._eq_bands)
+
+        def _save() -> None:
+            self.db.set_setting("radio_eq_enabled", en)
+            self.db.set_setting("radio_eq_preset", preset)
+            self.db.set_setting("radio_eq_preamp", preamp)
+            self.db.set_setting("radio_eq_bands", bands_json)
+
+        submit_task(_save)
+
+    def _refresh_live_eq_chain(self) -> None:
+        if self._is_playing and self._current_station is not None and self._enable_multimedia:
+            self._start_stream(self._current_station)
+
     def _switch_tab(self, tab: str) -> None:
         self._active_tab = tab
         self._browse_tab_btn.setChecked(tab == "Browse")
@@ -932,9 +1364,13 @@ class OnlineRadioModule(BaseModuleScreen):
         return station
 
     def apply_theme(self, palette: ThemePalette) -> None:
+        self._last_palette = palette
         self._play_delegate.set_theme_colors(palette)
         self._fav_delegate.set_theme_colors(palette)
         self._table.viewport().update()
+        if self._eq_dialog is not None:
+            self._eq_dialog.apply_theme(palette)
+        recolor_widget_icons(self, palette)
 
     def _on_table_clicked(self, index: QModelIndex) -> None:
         station = self._model.station_at(index.row())
@@ -1022,21 +1458,158 @@ class OnlineRadioModule(BaseModuleScreen):
         """Compatibility helper for starting playback of selected/default station."""
         self.play_current()
 
+    def _stop_eq_pipeline(self) -> None:
+        self._eq_stream_gen += 1
+        self._eq_stop_event.set()
+        self._eq_pump_timer.stop()
+        with self._eq_pcm_lock:
+            self._eq_pcm_queue.clear()
+        proc = self._eq_proc
+        self._eq_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        if self._eq_sink is not None:
+            try:
+                self._eq_sink.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._eq_sink = None
+            self._eq_io = None
+
+    def _drain_eq_pcm_to_sink(self) -> None:
+        if self._eq_io is None or self._eq_sink is None:
+            return
+        with self._eq_pcm_lock:
+            if not self._eq_pcm_queue:
+                return
+            free = self._eq_sink.bytesFree()
+            while self._eq_pcm_queue and free > 0:
+                chunk = self._eq_pcm_queue[0]
+                if len(chunk) <= free:
+                    self._eq_io.write(chunk)
+                    free -= len(chunk)
+                    self._eq_pcm_queue.pop(0)
+                else:
+                    self._eq_io.write(chunk[:free])
+                    self._eq_pcm_queue[0] = chunk[free:]
+                    free = 0
+
+    def _start_eq_filtered_stream(self, station: RadioStation, eq_filter: str) -> bool:
+        """Stream decoded & FFmpeg EQ-filtered audio into QAudioSink via a lock-protected queue."""
+        if not (self._enable_multimedia and HAS_MULTIMEDIA and QAudioSink and QAudioFormat and QMediaDevices):
+            return False
+        try:
+            dev = QMediaDevices.defaultAudioOutput()
+            fmt = QAudioFormat()
+            fmt.setSampleRate(44100)
+            fmt.setChannelCount(2)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not dev.isFormatSupported(fmt):
+                return False
+            self._eq_sink = QAudioSink(dev, fmt, self)
+            vol = 0.0 if self._is_muted else max(0.0, min(1.0, self._volume_slider.value() / 100.0))
+            self._eq_sink.setVolume(vol)
+            self._eq_io = self._eq_sink.start()
+            if self._eq_io is None:
+                self._eq_sink = None
+                return False
+
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            cmd = [
+                ffmpeg_exe,
+                "-loglevel",
+                "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-i",
+                station.stream_url,
+                "-vn",
+                "-af",
+                eq_filter,
+                "-f",
+                "s16le",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+                "pipe:1",
+            ]
+            self._eq_stop_event.clear()
+            gen = self._eq_stream_gen
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._eq_proc = proc
+            self._eq_pump_timer.start()
+
+            def _pump() -> None:
+                wrote_any = False
+                try:
+                    assert proc.stdout is not None
+                    while not self._eq_stop_event.is_set() and gen == self._eq_stream_gen:
+                        chunk = proc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        wrote_any = True
+                        with self._eq_pcm_lock:
+                            if len(self._eq_pcm_queue) < 80:
+                                self._eq_pcm_queue.append(chunk)
+                except Exception:  # noqa: BLE001
+                    pass
+                if gen == self._eq_stream_gen and not wrote_any and self._user_wants_play:
+                    QTimer.singleShot(0, lambda: self._fallback_to_direct_player(station, gen))
+
+            threading.Thread(target=_pump, daemon=True).start()
+            return True
+        except Exception:  # noqa: BLE001
+            self._stop_eq_pipeline()
+            return False
+
+    def _fallback_to_direct_player(self, station: RadioStation, expected_gen: int) -> None:
+        if expected_gen == self._eq_stream_gen and self._user_wants_play:
+            self._stop_eq_pipeline()
+            if self._player is not None:
+                self._player.setSource(QUrl(station.stream_url))
+                self._player.play()
+
     def _start_stream(self, station: RadioStation) -> None:
+        self._stop_eq_pipeline()
         if self._player is not None:
+            self._player.stop()
+
+        eq_filter = build_ffmpeg_eq_filter(self._eq_enabled, self._eq_preamp, self._eq_bands)
+        used_eq_sink = False
+        if eq_filter and self._enable_multimedia:
+            used_eq_sink = self._start_eq_filtered_stream(station, eq_filter)
+
+        if not used_eq_sink and self._player is not None:
             self._player.setSource(QUrl(station.stream_url))
             self._player.play()
 
         self._is_playing = True
         self._is_paused = False
         self._now_title.setText(station.name)
-        self._now_status.setText(f"Playing • {station.codec} {station.bitrate or ''} kbps".strip())
+        eq_tag = f" • EQ: {self._eq_preset}" if (self._eq_enabled and eq_filter) else ""
+        self._now_status.setText(f"Playing • {station.codec} {station.bitrate or ''} kbps{eq_tag}".strip())
         self._model.set_playing_uuid(station.station_uuid)
         self.background_status_changed.emit(self.module_id, self.background_status())
 
     def pause_playback(self) -> None:
         if not self._is_playing:
             return
+        self._stop_eq_pipeline()
         if self._player is not None:
             self._player.pause()
         self._is_playing = False
@@ -1050,6 +1623,7 @@ class OnlineRadioModule(BaseModuleScreen):
         self._user_wants_play = False
         self._reconnect_timer.stop()
         self._reconnect_attempts = 0
+        self._stop_eq_pipeline()
         if self._player is not None:
             self._player.stop()
         self._is_playing = False
@@ -1064,10 +1638,16 @@ class OnlineRadioModule(BaseModuleScreen):
         self._mute_btn.setText("Unmute" if checked else "Mute")
         if self._audio_output is not None:
             self._audio_output.setMuted(checked)
+        if self._eq_sink is not None:
+            vol = 0.0 if checked else max(0.0, min(1.0, self._volume_slider.value() / 100.0))
+            self._eq_sink.setVolume(vol)
 
     def _on_volume_changed(self, value: int) -> None:
+        vol = max(0.0, min(1.0, value / 100.0))
         if self._audio_output is not None:
-            self._audio_output.setVolume(max(0.0, min(1.0, value / 100.0)))
+            self._audio_output.setVolume(vol)
+        if self._eq_sink is not None:
+            self._eq_sink.setVolume(0.0 if self._is_muted else vol)
 
     def _on_sleep_selected(self, index: int) -> None:
         secs = self._sleep_combo.itemData(index)
@@ -1143,6 +1723,9 @@ class OnlineRadioModule(BaseModuleScreen):
         return ""
 
     def shutdown(self) -> None:
+        self._eq_apply_timer.stop()
         self._sleep_timer.stop()
         self._reconnect_timer.stop()
+        if self._eq_dialog is not None:
+            self._eq_dialog.close()
         self.stop_playback()

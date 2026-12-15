@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import wave
 from collections import deque
@@ -40,7 +41,13 @@ from PySide6.QtWidgets import (
 from core.database import DatabaseManager
 from core.paths import get_user_data_dir
 from core.security import sanitize_file_path
-from core.theme_manager import ThemePalette, attach_themed_icon
+from core.theme_manager import (
+    DEFAULT_THEME_NAME,
+    THEMES,
+    ThemePalette,
+    attach_themed_icon,
+    recolor_widget_icons,
+)
 from core.workers import submit_task
 from modules.base import BaseModuleScreen
 
@@ -71,7 +78,86 @@ CODEC_ARGS: dict[str, list[str]] = {
     "ogg": ["-c:a", "libopus"],
     "m4a": ["-c:a", "aac"],
     "mp3": ["-c:a", "libmp3lame"],
+    "wav": ["-c:a", "pcm_s16le"],
 }
+
+RECORDER_FORMAT_LABELS: dict[str, str] = {
+    "ogg": ".ogg (Opus)",
+    "m4a": ".m4a (AAC)",
+    "mp3": ".mp3 (LAME)",
+    "wav": ".wav (PCM)",
+}
+
+RECORDER_FONT_SCALES: dict[str, tuple[int, int]] = {
+    "Small": (9, 24),
+    "Medium": (10, 28),
+    "Large": (12, 34),
+}
+
+
+def estimate_mb_per_min(fmt: str, bitrate: str = "128k") -> float:
+    """Return estimated storage consumption in MB/min for the given audio format and bitrate."""
+    clean_fmt = fmt.lower().lstrip(".")
+    if clean_fmt == "wav":
+        return 10.1
+    digits = "".join(ch for ch in str(bitrate) if ch.isdigit())
+    kbps = float(digits) if digits else 128.0
+    factor = kbps / 128.0
+    base_rates = {
+        "ogg": 0.17,
+        "m4a": 0.48,
+        "mp3": 0.96,
+    }
+    rate = base_rates.get(clean_fmt, 0.96) * factor
+    return round(rate, 2)
+
+
+def format_storage_rate_label(fmt: str, bitrate: str = "128k") -> str:
+    """Format e.g. '.ogg (Opus) — ~0.17 MB/min' for UI badges and dropdowns."""
+    clean_fmt = fmt.lower().lstrip(".")
+    title = RECORDER_FORMAT_LABELS.get(clean_fmt, f".{clean_fmt}")
+    rate = estimate_mb_per_min(clean_fmt, bitrate)
+    rate_str = f"{rate:.1f}" if clean_fmt == "wav" else f"{rate:.2f}"
+    return f"{title} — ~{rate_str} MB/min"
+
+
+def decode_to_temp_wav(src_path: Path, dst_wav: Path | None = None) -> Path:
+    """Decode any supported audio recording (.ogg/.m4a/.mp3/.wav/.flac) to PCM .wav for reliable playback."""
+    safe_src = sanitize_file_path(
+        src_path,
+        allowed_extensions=(".wav", ".ogg", ".opus", ".mp3", ".m4a", ".flac"),
+    )
+    if dst_wav is None:
+        fd, tmp_name = tempfile.mkstemp(prefix="smartdesk_play_", suffix=".wav")
+        os.close(fd)
+        target = Path(tmp_name)
+    else:
+        target = sanitize_file_path(dst_wav, allowed_extensions=(".wav",))
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(safe_src),
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        str(target),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg decode failed ({proc.returncode}): {proc.stderr.strip()}")
+    return target
 
 
 def generate_next_recording_stem(target_dir: Path, today: datetime | None = None) -> str:
@@ -126,7 +212,7 @@ def convert_audio_file(
     )
     safe_dst = sanitize_file_path(
         dst_path,
-        allowed_extensions=(".ogg", ".m4a", ".mp3"),
+        allowed_extensions=(".ogg", ".m4a", ".mp3", ".wav"),
     )
     fmt = target_format.lower().lstrip(".")
     if fmt not in CODEC_ARGS:
@@ -141,10 +227,10 @@ def convert_audio_file(
         str(safe_src),
         "-vn",
         *CODEC_ARGS[fmt],
-        "-b:a",
-        bitrate,
-        str(safe_dst),
     ]
+    if fmt != "wav":
+        cmd.extend(["-b:a", bitrate])
+    cmd.append(str(safe_dst))
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -278,6 +364,7 @@ class SoundRecorderModule(BaseModuleScreen):
 
         self._pcm_lock = threading.Lock()
         self._pcm_chunks: list[np.ndarray] = []
+        self._captured_pcm_bytes = 0
         self._latest_rms = 0.02
         self._hp_prev_x = 0.0
         self._hp_prev_y = 0.0
@@ -287,10 +374,19 @@ class SoundRecorderModule(BaseModuleScreen):
         self._enable_multimedia = enable_multimedia
         self._all_recording_rows: list[dict] = []
 
+        saved_font_size = self.db.get_setting("recorder_font_size", "Medium") or "Medium"
+        self._font_size_preset = saved_font_size if saved_font_size in RECORDER_FONT_SCALES else "Medium"
+        self._last_palette: ThemePalette = THEMES[DEFAULT_THEME_NAME].day
+
         self._player = None
         self._audio_output = None
         self._scrubbing = False
         self._playing_path: str | None = None
+        self._playing_raw_path: str | None = None
+        self._active_playback_temp_wav: Path | None = None
+        self._tried_wav_fallback = False
+        self._playback_gen = 0
+        self._font_size_combo: QComboBox | None = None
         if enable_multimedia and HAS_MULTIMEDIA and QMediaPlayer is not None and QAudioOutput is not None:
             try:
                 self._audio_output = QAudioOutput(self)
@@ -300,6 +396,8 @@ class SoundRecorderModule(BaseModuleScreen):
                 self._player.positionChanged.connect(self._on_playback_position)
                 self._player.durationChanged.connect(self._on_playback_duration)
                 self._player.playbackStateChanged.connect(self._on_playback_state)
+                self._player.errorOccurred.connect(self._on_player_error)
+                self._player.mediaStatusChanged.connect(self._on_player_media_status)
             except Exception:  # noqa: BLE001
                 self._player = None
                 self._audio_output = None
@@ -317,11 +415,12 @@ class SoundRecorderModule(BaseModuleScreen):
         self._wave_timer.timeout.connect(self._on_wave_tick)
 
         self._build_ui()
+        self._apply_recorder_font_scale(self._font_size_preset)
         self._refresh_input_devices()
         self._load_recordings_async()
 
     def create_action_controls(self) -> list[QWidget]:
-        """Internal mode switcher: Basic and Advance."""
+        """Internal mode switcher (Basic/Advance) plus Font Size selector."""
         wrap = QFrame(self)
         wrap.setObjectName("SegmentedSwitch")
         row = QHBoxLayout(wrap)
@@ -342,7 +441,16 @@ class SoundRecorderModule(BaseModuleScreen):
             self._mode_buttons[mode_name] = btn
             row.addWidget(btn)
 
-        return [wrap]
+        font_lbl = QLabel("Font Size:")
+        font_lbl.setObjectName("MutedLabel")
+        self._font_size_combo = QComboBox(self)
+        self._font_size_combo.setObjectName("RecorderFontSizeCombo")
+        self._font_size_combo.setMinimumWidth(95)
+        self._font_size_combo.addItems(list(RECORDER_FONT_SCALES.keys()))
+        self._font_size_combo.setCurrentText(self._font_size_preset)
+        self._font_size_combo.currentTextChanged.connect(self.set_font_size_preset)
+
+        return [wrap, font_lbl, self._font_size_combo]
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -373,8 +481,11 @@ class SoundRecorderModule(BaseModuleScreen):
         self._timer_label.setStyleSheet('font-size: 28px; font-weight: 800; font-family: Consolas, "Cascadia Mono", monospace;')
         self._state_label = QLabel("Ready (.ogg Opus)")
         self._state_label.setObjectName("MutedLabel")
+        self._storage_rate_lbl = QLabel("Format: OGG Opus (~0.17 MB/min)   •   Captured: 0.0 KB")
+        self._storage_rate_lbl.setObjectName("StatusPill")
         time_col.addWidget(self._timer_label)
         time_col.addWidget(self._state_label)
+        time_col.addWidget(self._storage_rate_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
         ctrl_row.addLayout(time_col, 1)
 
         self._record_btn = QPushButton("Record")
@@ -425,12 +536,13 @@ class SoundRecorderModule(BaseModuleScreen):
 
         self._format_combo = QComboBox()
         self._format_combo.setObjectName("RecorderFormatCombo")
-        self._format_combo.addItems(["ogg", "m4a", "mp3"])
-
         self._bitrate_combo = QComboBox()
         self._bitrate_combo.setObjectName("RecorderBitrateCombo")
         self._bitrate_combo.addItems(["64k", "96k", "128k", "192k", "256k", "320k"])
         self._bitrate_combo.setCurrentText("128k")
+        self._populate_format_combo()
+        self._format_combo.currentIndexChanged.connect(lambda _i: self._update_storage_rate_label())
+        self._bitrate_combo.currentTextChanged.connect(self._on_bitrate_changed)
 
         cs_hdr = QLabel("Capture Settings")
         cs_hdr.setObjectName("SecondaryLabel")
@@ -471,7 +583,7 @@ class SoundRecorderModule(BaseModuleScreen):
         conv_form.addRow("Destination:", dst_row)
 
         self._conv_target_fmt = QComboBox()
-        self._conv_target_fmt.addItems(["ogg", "m4a", "mp3"])
+        self._conv_target_fmt.addItems(["ogg", "m4a", "mp3", "wav"])
         self._conv_target_fmt.currentTextChanged.connect(lambda _t: self._sync_default_convert_dest())
         self._conv_bitrate = QComboBox()
         self._conv_bitrate.addItems(["96k", "128k", "192k", "256k", "320k"])
@@ -535,9 +647,9 @@ class SoundRecorderModule(BaseModuleScreen):
         lib_hdr_row.addWidget(delete_btn)
         lib_layout.addLayout(lib_hdr_row)
 
-        self._recordings_table = QTableWidget(0, 5)
+        self._recordings_table = QTableWidget(0, 6)
         self._recordings_table.setObjectName("RecordingsTable")
-        self._recordings_table.setHorizontalHeaderLabels(["Filename", "Format", "Duration", "Size", "Date"])
+        self._recordings_table.setHorizontalHeaderLabels(["Filename", "Format", "Duration", "Size", "Date", "Action"])
         self._recordings_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._recordings_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._recordings_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -545,7 +657,7 @@ class SoundRecorderModule(BaseModuleScreen):
         self._recordings_table.setShowGrid(False)
         tbl_hdr = self._recordings_table.horizontalHeader()
         tbl_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col_idx in (1, 2, 3, 4):
+        for col_idx in (1, 2, 3, 4, 5):
             tbl_hdr.setSectionResizeMode(col_idx, QHeaderView.ResizeMode.ResizeToContents)
         self._recordings_table.itemDoubleClicked.connect(lambda _i: self.toggle_library_playback())
         lib_layout.addWidget(self._recordings_table, 1)
@@ -587,13 +699,91 @@ class SoundRecorderModule(BaseModuleScreen):
             btn.setChecked(name == mode)
             btn.blockSignals(False)
         self._advance_panel.setVisible(mode == "Advance")
+        self._update_storage_rate_label()
 
     @property
     def recorder_mode(self) -> str:
         return self._mode
 
+    def _populate_format_combo(self) -> None:
+        selected_fmt = self._format_combo.currentData() or "ogg"
+        bitrate = self._bitrate_combo.currentText() or "128k"
+        self._format_combo.blockSignals(True)
+        self._format_combo.clear()
+        for fmt in ("ogg", "m4a", "mp3", "wav"):
+            self._format_combo.addItem(format_storage_rate_label(fmt, bitrate), userData=fmt)
+        idx = self._format_combo.findData(selected_fmt)
+        self._format_combo.setCurrentIndex(max(0, idx))
+        self._format_combo.blockSignals(False)
+
+    def _on_bitrate_changed(self, _text: str) -> None:
+        self._populate_format_combo()
+        self._update_storage_rate_label()
+
+    def _update_storage_rate_label(self) -> None:
+        fmt = self._selected_output_format()
+        bitrate = self._selected_bitrate()
+        rate = estimate_mb_per_min(fmt, bitrate)
+        rate_str = f"{rate:.1f}" if fmt == "wav" else f"{rate:.2f}"
+        if fmt == "ogg":
+            badge = f"Format: OGG Opus (~{rate_str} MB/min)"
+        else:
+            badge = f"Format: {RECORDER_FORMAT_LABELS.get(fmt, fmt)} (~{rate_str} MB/min)"
+
+        # Live estimated captured bytes based on elapsed capture or PCM buffer
+        est_bytes = int((rate * 1024.0 * 1024.0 / 60.0) * float(self._elapsed_seconds))
+        if self._captured_pcm_bytes > 0 and fmt == "wav":
+            est_bytes = max(est_bytes, self._captured_pcm_bytes // 2)
+        if est_bytes <= 0:
+            cap_str = "0.0 KB"
+        elif est_bytes < 1024 * 1024:
+            cap_str = f"{est_bytes / 1024.0:.1f} KB"
+        else:
+            cap_str = f"{est_bytes / (1024.0 * 1024.0):.2f} MB"
+        self._storage_rate_lbl.setText(f"{badge}   •   Captured: {cap_str}")
+
+    def set_font_size_preset(self, preset: str) -> None:
+        """Apply readable Segoe UI / Consolas font scaling across Sound Recorder."""
+        if preset not in RECORDER_FONT_SCALES:
+            return
+        self._font_size_preset = preset
+        self._apply_recorder_font_scale(preset)
+        submit_task(self.db.set_setting, "recorder_font_size", preset)
+
+    def _apply_recorder_font_scale(self, preset: str) -> None:
+        body_pt, timer_px = RECORDER_FONT_SCALES.get(preset, (10, 28))
+        ui_font = QFont("Segoe UI", body_pt)
+        ui_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        self.setFont(ui_font)
+        for child in self.findChildren(QWidget):
+            if child is self._timer_label:
+                continue
+            f = QFont(ui_font)
+            if child.objectName() in ("SecondaryLabel",):
+                f.setWeight(QFont.Weight.DemiBold)
+                f.setPointSize(body_pt + 1)
+            elif child.objectName() == "MutedLabel":
+                f.setPointSize(max(9, body_pt - 1))
+            child.setFont(f)
+
+        t_font = QFont("Consolas", timer_px)
+        t_font.setStyleHint(QFont.StyleHint.Monospace)
+        t_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+        t_font.setBold(True)
+        self._timer_label.setFont(t_font)
+        self._timer_label.setStyleSheet(
+            f'font-size: {timer_px}px; font-weight: 800; font-family: Consolas, "Cascadia Mono", monospace;'
+        )
+        self._recordings_table.verticalHeader().setDefaultSectionSize(max(36, body_pt * 3 + 8))
+
     def apply_theme(self, palette: ThemePalette) -> None:
+        self._last_palette = palette
+        super().apply_theme(palette)
         self._waveform.set_colors(palette.bg_secondary, palette.accent)
+        self._timer_label.setStyleSheet(
+            f'color: {palette.text_primary}; font-size: {RECORDER_FONT_SCALES[self._font_size_preset][1]}px; '
+            f'font-weight: 800; font-family: Consolas, "Cascadia Mono", monospace;'
+        )
 
     def _refresh_input_devices(self) -> None:
         self._mic_combo.clear()
@@ -618,6 +808,7 @@ class SoundRecorderModule(BaseModuleScreen):
         rms = float(np.sqrt(np.mean(np.square(chunk)))) if chunk.size else 0.0
         with self._pcm_lock:
             self._pcm_chunks.append(chunk)
+            self._captured_pcm_bytes += int(chunk.nbytes)
             self._latest_rms = min(1.0, rms * 6.0)
 
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
@@ -669,9 +860,7 @@ class SoundRecorderModule(BaseModuleScreen):
             self._latest_rms = 0.02
         self._hp_prev_x = 0.0
         self._hp_prev_y = 0.0
-        self._elapsed_seconds = 0
-        self._timer_label.setText("00:00:00")
-        self._waveform.reset()
+        self._reset_capture_display()
 
         device_idx = self._mic_combo.currentData() if self._mode == "Advance" else None
         try:
@@ -722,7 +911,14 @@ class SoundRecorderModule(BaseModuleScreen):
     def _selected_output_format(self) -> str:
         if self._mode == "Basic":
             return "ogg"
-        return self._format_combo.currentText() or "ogg"
+        data = self._format_combo.currentData()
+        if isinstance(data, str) and data:
+            return data
+        txt = self._format_combo.currentText().strip()
+        for fmt in ("ogg", "m4a", "mp3", "wav"):
+            if txt.startswith(f".{fmt}") or txt == fmt:
+                return fmt
+        return "ogg"
 
     def _selected_bitrate(self) -> str:
         if self._mode == "Basic":
@@ -759,12 +955,18 @@ class SoundRecorderModule(BaseModuleScreen):
             self._pcm_chunks.clear()
         return chunks
 
+    def _reset_capture_display(self) -> None:
+        self._elapsed_seconds = 0
+        self._captured_pcm_bytes = 0
+        self._timer_label.setText("00:00:00")
+        self._waveform.reset()
+        self._update_storage_rate_label()
+
     def discard_recording(self) -> None:
         if not self._is_recording:
             return
         self._stop_capture_stream()
-        self._waveform.reset()
-        self._timer_label.setText("00:00:00")
+        self._reset_capture_display()
         self._state_label.setText("Recording discarded")
 
     def stop_recording(self) -> None:
@@ -774,6 +976,7 @@ class SoundRecorderModule(BaseModuleScreen):
         fmt = self._selected_output_format()
         bitrate = self._selected_bitrate()
         chunks = self._stop_capture_stream()
+        self._reset_capture_display()
         self._state_label.setText("Encoding & saving in background...")
 
         def _encode_and_store() -> list[dict]:
@@ -809,6 +1012,7 @@ class SoundRecorderModule(BaseModuleScreen):
             return self._query_all_recordings()
 
         def _done(rows: list[dict]) -> None:
+            self._reset_capture_display()
             self._state_label.setText("Saved recording")
             self._populate_recordings(rows)
 
@@ -822,6 +1026,7 @@ class SoundRecorderModule(BaseModuleScreen):
         if self._is_recording and not self._is_paused:
             self._elapsed_seconds += 1
             self._timer_label.setText(_format_hms(self._elapsed_seconds))
+            self._update_storage_rate_label()
 
     def _on_wave_tick(self) -> None:
         if not self._is_recording or self._is_paused:
@@ -949,6 +1154,67 @@ class SoundRecorderModule(BaseModuleScreen):
             self._recordings_table.setItem(row_idx, 3, size_item)
             self._recordings_table.setItem(row_idx, 4, date_item)
 
+            is_active = self._playing_raw_path == str(fpath) and self._is_player_playing()
+            row_play_btn = QPushButton("Pause" if is_active else "Play")
+            row_play_btn.setObjectName("AccentButton" if is_active else "CompactButton")
+            attach_themed_icon(
+                row_play_btn,
+                "pause" if is_active else "play",
+                role="accent_text" if is_active else "text_primary",
+                size=14,
+                palette=self._last_palette,
+            )
+            row_play_btn.clicked.connect(
+                lambda _c=False, r_idx=row_idx, r_data=row: self._on_row_play_clicked(r_idx, r_data)
+            )
+            self._recordings_table.setCellWidget(row_idx, 5, row_play_btn)
+
+    def _is_player_playing(self) -> bool:
+        return bool(
+            self._player is not None
+            and QMediaPlayer is not None
+            and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+
+    def _refresh_row_play_buttons(self) -> None:
+        is_playing = self._is_player_playing()
+        for r_idx in range(self._recordings_table.rowCount()):
+            item = self._recordings_table.item(r_idx, 0)
+            btn = self._recordings_table.cellWidget(r_idx, 5)
+            if item is None or not isinstance(btn, QPushButton):
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole) or {}
+            active = is_playing and self._playing_raw_path == str(data.get("file_path", ""))
+            btn.setText("Pause" if active else "Play")
+            btn.setObjectName("AccentButton" if active else "CompactButton")
+            attach_themed_icon(
+                btn,
+                "pause" if active else "play",
+                role="accent_text" if active else "text_primary",
+                size=14,
+                palette=self._last_palette,
+            )
+
+    def _on_row_play_clicked(self, row_idx: int, row_data: dict) -> None:
+        self._recordings_table.selectRow(row_idx)
+        if self._playing_raw_path == str(row_data.get("file_path", "")) and self._player is not None and QMediaPlayer is not None:
+            if self._player.playbackState() in (
+                QMediaPlayer.PlaybackState.PlayingState,
+                QMediaPlayer.PlaybackState.PausedState,
+            ):
+                self.toggle_library_playback()
+                return
+        self.play_recording_data(row_data)
+
+    def _cleanup_temp_playback_wav(self) -> None:
+        tmp = self._active_playback_temp_wav
+        self._active_playback_temp_wav = None
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _selected_recording(self) -> dict | None:
         row = self._recordings_table.currentRow()
         if row < 0:
@@ -960,40 +1226,120 @@ class SoundRecorderModule(BaseModuleScreen):
         return data if isinstance(data, dict) else None
 
     def toggle_library_playback(self) -> None:
+        selected = self._selected_recording()
         if self._player is None:
+            return
+        if selected is not None and str(selected.get("file_path", "")) != self._playing_raw_path:
+            self.play_recording_data(selected)
             return
         if QMediaPlayer is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._player.pause()
             self._lib_play_btn.setText("Play")
+            attach_themed_icon(self._lib_play_btn, "play", role="accent_text")
             self._state_label.setText("Playback paused")
+            self._refresh_row_play_buttons()
             return
         if QMediaPlayer is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
             self._player.play()
             self._lib_play_btn.setText("Pause")
+            attach_themed_icon(self._lib_play_btn, "pause", role="accent_text")
+            if self._playing_raw_path:
+                self._state_label.setText(f"Playing {Path(self._playing_raw_path).name}")
+            self._refresh_row_play_buttons()
             return
         self.play_selected_recording()
 
     def play_selected_recording(self) -> None:
         data = self._selected_recording()
-        if data is None or self._player is None:
+        if data is None and self._recordings_table.rowCount() > 0:
+            self._recordings_table.selectRow(0)
+            data = self._selected_recording()
+        if data is None:
             return
+        self.play_recording_data(data)
+
+    def play_recording_data(self, data: dict) -> None:
         fpath = Path(str(data["file_path"]))
         if not fpath.exists():
             self._state_label.setText(f"File missing: {fpath.name}")
             return
+        self._playback_gen += 1
+        gen = self._playback_gen
+        self._cleanup_temp_playback_wav()
+        self._playing_raw_path = str(fpath)
+        self._tried_wav_fallback = False
+
+        if self._player is None:
+            return
+        # On Windows Media Foundation, .ogg/.opus often lacks a native codec; play decoded temp WAV cleanly
+        if fpath.suffix.lower() in (".ogg", ".opus", ".flac"):
+            self._tried_wav_fallback = True
+            self._trigger_wav_playback_fallback(fpath, gen)
+            return
+
         self._playing_path = str(fpath)
+        self._player.stop()
         self._player.setSource(QUrl.fromLocalFile(str(fpath)))
         self._player.play()
         self._lib_play_btn.setText("Pause")
+        attach_themed_icon(self._lib_play_btn, "pause", role="accent_text")
         self._state_label.setText(f"Playing {fpath.name}")
+        self._refresh_row_play_buttons()
+
+    def _trigger_wav_playback_fallback(self, fpath: Path, expected_gen: int) -> None:
+        self._state_label.setText(f"Decoding {fpath.name}...")
+
+        def _decode() -> tuple[int, Path, str]:
+            wav_path = decode_to_temp_wav(fpath)
+            return expected_gen, wav_path, fpath.name
+
+        def _ready(res: tuple[int, Path, str]) -> None:
+            gen, wav_path, orig_name = res
+            if gen != self._playback_gen or self._player is None:
+                wav_path.unlink(missing_ok=True)
+                return
+            self._active_playback_temp_wav = wav_path
+            self._playing_path = str(wav_path)
+            self._player.stop()
+            self._player.setSource(QUrl.fromLocalFile(str(wav_path)))
+            self._player.play()
+            self._lib_play_btn.setText("Pause")
+            attach_themed_icon(self._lib_play_btn, "pause", role="accent_text")
+            self._state_label.setText(f"Playing {orig_name}")
+            self._refresh_row_play_buttons()
+
+        submit_task(
+            _decode,
+            on_success=_ready,
+            on_error=lambda err: self._state_label.setText(f"Playback decode error: {err.splitlines()[0]}"),
+        )
+
+    def _on_player_error(self, _error: object, error_string: str) -> None:
+        if not self._tried_wav_fallback and self._playing_raw_path:
+            self._tried_wav_fallback = True
+            self._trigger_wav_playback_fallback(Path(self._playing_raw_path), self._playback_gen)
+            return
+        self._state_label.setText(f"Playback error: {error_string}")
+
+    def _on_player_media_status(self, status: object) -> None:
+        if QMediaPlayer is None:
+            return
+        if status == QMediaPlayer.MediaStatus.InvalidMedia and not self._tried_wav_fallback and self._playing_raw_path:
+            self._tried_wav_fallback = True
+            self._trigger_wav_playback_fallback(Path(self._playing_raw_path), self._playback_gen)
 
     def stop_library_playback(self) -> None:
+        self._playback_gen += 1
         if self._player is not None:
             self._player.stop()
+        self._cleanup_temp_playback_wav()
         self._playing_path = None
+        self._playing_raw_path = None
         self._lib_play_btn.setText("Play")
+        attach_themed_icon(self._lib_play_btn, "play", role="accent_text")
         self._scrub_slider.setValue(0)
         self._scrub_time_lbl.setText("00:00 / 00:00")
+        self._refresh_row_play_buttons()
 
     def _on_playback_position(self, pos_ms: int) -> None:
         if not self._scrubbing:
@@ -1010,7 +1356,9 @@ class SoundRecorderModule(BaseModuleScreen):
     def _on_playback_state(self, state: object) -> None:
         if QMediaPlayer is not None and state == QMediaPlayer.PlaybackState.StoppedState:
             self._lib_play_btn.setText("Play")
+            attach_themed_icon(self._lib_play_btn, "play", role="accent_text")
             self._scrub_slider.setValue(0)
+            self._refresh_row_play_buttons()
 
     def _on_scrub_released(self) -> None:
         self._scrubbing = False

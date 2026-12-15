@@ -41,6 +41,10 @@ class BaseModuleScreen(QWidget):
         """Return module-specific action widgets to place in the Child top bar."""
         return []
 
+    def create_right_bar_controls(self) -> list[QWidget]:
+        """Return module-specific controls placed immediately left of [Day | Night | Auto]."""
+        return []
+
     def background_status(self) -> str:
         """Return a short indicator string if active in background, else ''."""
         return ""
