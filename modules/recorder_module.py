@@ -23,14 +23,16 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QTableWidget,
     QTableWidgetItem,
@@ -453,9 +455,21 @@ class SoundRecorderModule(BaseModuleScreen):
         return [wrap, font_lbl, self._font_size_combo]
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
-        root.setSpacing(12)
+        outer_root = QVBoxLayout(self)
+        outer_root.setContentsMargins(0, 0, 0, 0)
+        outer_root.setSpacing(0)
+
+        self._body_scroll = QScrollArea()
+        self._body_scroll.setObjectName("RecorderBodyScroll")
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        scroll_content = QWidget()
+        root = QVBoxLayout(scroll_content)
+        root.setContentsMargins(20, 16, 20, 20)
+        root.setSpacing(14)
 
         # Top capture panel
         cap_card = QFrame()
@@ -520,24 +534,29 @@ class SoundRecorderModule(BaseModuleScreen):
         # Advance Mode panel (hidden in Basic mode)
         self._advance_panel = QFrame()
         self._advance_panel.setObjectName("PanelSurface")
-        adv_layout = QHBoxLayout(self._advance_panel)
-        adv_layout.setContentsMargins(16, 14, 16, 14)
-        adv_layout.setSpacing(18)
+        adv_layout = QVBoxLayout(self._advance_panel)
+        adv_layout.setContentsMargins(18, 14, 18, 16)
+        adv_layout.setSpacing(12)
 
-        # Left half: Capture Settings
+        # Top section: Capture Settings
         cap_settings_box = QWidget()
-        cs_form = QFormLayout(cap_settings_box)
-        cs_form.setSpacing(8)
+        cs_grid = QGridLayout(cap_settings_box)
+        cs_grid.setContentsMargins(0, 0, 0, 0)
+        cs_grid.setHorizontalSpacing(12)
+        cs_grid.setVerticalSpacing(10)
 
         self._mic_combo = QComboBox()
         self._mic_combo.setObjectName("RecorderMicCombo")
+        self._mic_combo.setMinimumHeight(32)
         self._noise_filter_chk = QCheckBox("Noise Suppression / High-Pass Filter (80 Hz)")
         self._noise_filter_chk.setObjectName("RecorderNoiseFilterChk")
 
         self._format_combo = QComboBox()
         self._format_combo.setObjectName("RecorderFormatCombo")
+        self._format_combo.setMinimumHeight(32)
         self._bitrate_combo = QComboBox()
         self._bitrate_combo.setObjectName("RecorderBitrateCombo")
+        self._bitrate_combo.setMinimumHeight(32)
         self._bitrate_combo.addItems(["64k", "96k", "128k", "192k", "256k", "320k"])
         self._bitrate_combo.setCurrentText("128k")
         self._populate_format_combo()
@@ -546,46 +565,86 @@ class SoundRecorderModule(BaseModuleScreen):
 
         cs_hdr = QLabel("Capture Settings")
         cs_hdr.setObjectName("SecondaryLabel")
-        cs_form.addRow(cs_hdr)
-        cs_form.addRow("Microphone:", self._mic_combo)
-        cs_form.addRow("Format:", self._format_combo)
-        cs_form.addRow("Bitrate:", self._bitrate_combo)
-        cs_form.addRow("", self._noise_filter_chk)
-        adv_layout.addWidget(cap_settings_box, 1)
+        cs_grid.addWidget(cs_hdr, 0, 0, 1, 4)
+        cs_grid.addWidget(QLabel("Microphone:"), 1, 0)
+        cs_grid.addWidget(self._mic_combo, 1, 1)
+        cs_grid.addWidget(QLabel("Format:"), 1, 2)
+        cs_grid.addWidget(self._format_combo, 1, 3)
+        cs_grid.addWidget(QLabel("Bitrate:"), 2, 0)
+        cs_grid.addWidget(self._bitrate_combo, 2, 1)
+        cs_grid.addWidget(self._noise_filter_chk, 2, 2, 1, 2)
+        cs_grid.setColumnStretch(1, 1)
+        cs_grid.setColumnStretch(3, 1)
+        adv_layout.addWidget(cap_settings_box)
 
-        # Right half: Audio Format Converter
+        adv_div = QFrame()
+        adv_div.setFrameShape(QFrame.Shape.HLine)
+        adv_div.setFrameShadow(QFrame.Shadow.Sunken)
+        adv_layout.addWidget(adv_div)
+
+        # Bottom section: Responsive Audio Format Converter QGridLayout (zero overlap)
         conv_box = QWidget()
-        conv_form = QFormLayout(conv_box)
-        conv_form.setSpacing(8)
+        conv_grid = QGridLayout(conv_box)
+        conv_grid.setContentsMargins(0, 2, 0, 14)
+        conv_grid.setHorizontalSpacing(12)
+        conv_grid.setVerticalSpacing(10)
 
+        conv_hdr_row = QHBoxLayout()
         conv_hdr = QLabel("Audio Format Converter")
         conv_hdr.setObjectName("SecondaryLabel")
-        conv_form.addRow(conv_hdr)
+        self._conv_status_lbl = QLabel("Ready")
+        self._conv_status_lbl.setObjectName("MutedLabel")
+        conv_hdr_row.addWidget(conv_hdr)
+        conv_hdr_row.addStretch(1)
+        conv_hdr_row.addWidget(self._conv_status_lbl)
+        conv_grid.addLayout(conv_hdr_row, 0, 0, 1, 3)
 
-        src_row = QHBoxLayout()
+        # Row 1: Source File
         self._conv_src_input = QLineEdit()
+        self._conv_src_input.setObjectName("RecorderConvertSrcInput")
+        self._conv_src_input.setReadOnly(True)
+        self._conv_src_input.setMinimumHeight(32)
+        self._conv_src_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._conv_src_input.setPlaceholderText("Select .wav, .ogg, .mp3, .m4a, .flac...")
         self._conv_src_input.textChanged.connect(self._sync_default_convert_dest)
-        browse_btn = QPushButton("Browse")
-        browse_btn.clicked.connect(self._browse_convert_source)
-        src_row.addWidget(self._conv_src_input, 1)
-        src_row.addWidget(browse_btn)
-        conv_form.addRow("Source File:", src_row)
 
-        dst_row = QHBoxLayout()
+        self._conv_browse_btn = QPushButton("Browse Source...")
+        self._conv_browse_btn.setObjectName("RecorderBrowseSourceBtn")
+        self._conv_browse_btn.setMinimumWidth(135)
+        self._conv_browse_btn.setMinimumHeight(32)
+        self._conv_browse_btn.setStyleSheet("padding: 6px 14px;")
+        self._conv_browse_btn.clicked.connect(self._browse_convert_source)
+
+        conv_grid.addWidget(QLabel("Source File:"), 1, 0)
+        conv_grid.addWidget(self._conv_src_input, 1, 1)
+        conv_grid.addWidget(self._conv_browse_btn, 1, 2)
+
+        # Row 2: Destination
         self._conv_dst_input = QLineEdit()
         self._conv_dst_input.setObjectName("RecorderConvertDestInput")
+        self._conv_dst_input.setReadOnly(True)
+        self._conv_dst_input.setMinimumHeight(32)
+        self._conv_dst_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._conv_dst_input.setPlaceholderText("Output file path (auto-filled or Save As...)")
-        save_as_btn = QPushButton("Save As...")
-        save_as_btn.clicked.connect(self._browse_convert_dest)
-        dst_row.addWidget(self._conv_dst_input, 1)
-        dst_row.addWidget(save_as_btn)
-        conv_form.addRow("Destination:", dst_row)
 
+        self._conv_save_as_btn = QPushButton("Save As...")
+        self._conv_save_as_btn.setObjectName("RecorderSaveAsBtn")
+        self._conv_save_as_btn.setMinimumWidth(135)
+        self._conv_save_as_btn.setMinimumHeight(32)
+        self._conv_save_as_btn.setStyleSheet("padding: 6px 14px;")
+        self._conv_save_as_btn.clicked.connect(self._browse_convert_dest)
+
+        conv_grid.addWidget(QLabel("Destination:"), 2, 0)
+        conv_grid.addWidget(self._conv_dst_input, 2, 1)
+        conv_grid.addWidget(self._conv_save_as_btn, 2, 2)
+
+        # Row 3: Target Format + Target Bitrate + Add to Library + Convert Audio
         self._conv_target_fmt = QComboBox()
+        self._conv_target_fmt.setMinimumHeight(32)
         self._conv_target_fmt.addItems(["ogg", "m4a", "mp3", "wav"])
         self._conv_target_fmt.currentTextChanged.connect(lambda _t: self._sync_default_convert_dest())
         self._conv_bitrate = QComboBox()
+        self._conv_bitrate.setMinimumHeight(32)
         self._conv_bitrate.addItems(["96k", "128k", "192k", "256k", "320k"])
         self._conv_bitrate.setCurrentText("128k")
 
@@ -593,21 +652,28 @@ class SoundRecorderModule(BaseModuleScreen):
         self._conv_add_lib_chk.setObjectName("RecorderAddLibChk")
         self._conv_add_lib_chk.setChecked(True)
 
-        conv_btn_row = QHBoxLayout()
+        fmt_opts_row = QHBoxLayout()
+        fmt_opts_row.setSpacing(10)
+        fmt_opts_row.addWidget(self._conv_target_fmt)
+        fmt_opts_row.addWidget(QLabel("Bitrate:"))
+        fmt_opts_row.addWidget(self._conv_bitrate)
+        fmt_opts_row.addWidget(self._conv_add_lib_chk)
+        fmt_opts_row.addStretch(1)
+
         self._conv_run_btn = QPushButton("Convert Audio")
         self._conv_run_btn.setObjectName("AccentButton")
+        self._conv_run_btn.setMinimumWidth(155)
+        self._conv_run_btn.setMinimumHeight(34)
+        self._conv_run_btn.setStyleSheet("padding: 6px 16px;")
         attach_themed_icon(self._conv_run_btn, "convert", role="accent_text")
         self._conv_run_btn.clicked.connect(self.run_audio_conversion)
-        self._conv_status_lbl = QLabel("Ready")
-        self._conv_status_lbl.setObjectName("MutedLabel")
-        conv_btn_row.addWidget(self._conv_run_btn)
-        conv_btn_row.addWidget(self._conv_status_lbl, 1)
 
-        conv_form.addRow("Target Format:", self._conv_target_fmt)
-        conv_form.addRow("Target Bitrate:", self._conv_bitrate)
-        conv_form.addRow("", self._conv_add_lib_chk)
-        conv_form.addRow("", conv_btn_row)
-        adv_layout.addWidget(conv_box, 1)
+        conv_grid.addWidget(QLabel("Target Format:"), 3, 0)
+        conv_grid.addLayout(fmt_opts_row, 3, 1)
+        conv_grid.addWidget(self._conv_run_btn, 3, 2)
+        conv_grid.setColumnStretch(1, 1)
+
+        adv_layout.addWidget(conv_box)
 
         self._advance_panel.setVisible(False)
         root.addWidget(self._advance_panel)
@@ -649,6 +715,9 @@ class SoundRecorderModule(BaseModuleScreen):
 
         self._recordings_table = QTableWidget(0, 6)
         self._recordings_table.setObjectName("RecordingsTable")
+        self._recordings_table.setMinimumHeight(240)
+        self._recordings_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._recordings_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._recordings_table.setHorizontalHeaderLabels(["Filename", "Format", "Duration", "Size", "Date", "Action"])
         self._recordings_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._recordings_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -689,6 +758,8 @@ class SoundRecorderModule(BaseModuleScreen):
         lib_layout.addLayout(scrub_row)
 
         root.addWidget(lib_card, 1)
+        self._body_scroll.setWidget(scroll_content)
+        outer_root.addWidget(self._body_scroll, 1)
 
     def set_recorder_mode(self, mode: str) -> None:
         if mode not in ("Basic", "Advance"):
@@ -1015,6 +1086,9 @@ class SoundRecorderModule(BaseModuleScreen):
             self._reset_capture_display()
             self._state_label.setText("Saved recording")
             self._populate_recordings(rows)
+            if self._recordings_table.rowCount() > 0:
+                self._recordings_table.scrollToTop()
+                self._recordings_table.selectRow(0)
 
         submit_task(
             _encode_and_store,
@@ -1102,6 +1176,9 @@ class SoundRecorderModule(BaseModuleScreen):
             self._conv_status_lbl.setText(f"Done: {out_name}")
             if rows is not None:
                 self._populate_recordings(rows)
+                if self._recordings_table.rowCount() > 0:
+                    self._recordings_table.scrollToTop()
+                    self._recordings_table.selectRow(0)
 
         def _err(msg: str) -> None:
             self._conv_run_btn.setEnabled(True)

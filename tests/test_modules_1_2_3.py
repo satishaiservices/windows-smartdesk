@@ -489,8 +489,38 @@ def test_sound_recorder_playback_fallback_timer_reset_rates_and_fonts(
     rec = SoundRecorderModule(db, enable_multimedia=False)
     try:
         rec.create_action_controls()
+        rec.resize(1024, 680)
+        rec.show()
+        qapp.processEvents()
+
+        from PySide6.QtWidgets import QAbstractItemView, QFrame, QScrollArea, QSizePolicy
+
+        # Scrollable container + Library height + ScrollPerPixel
+        assert isinstance(rec._body_scroll, QScrollArea)
+        assert rec._body_scroll.widgetResizable() is True
+        assert rec._body_scroll.frameShape() == QFrame.Shape.NoFrame
+        assert rec._recordings_table.minimumHeight() >= 240
+        assert rec._recordings_table.verticalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerPixel
+
         # Advance mode format dropdown dynamically updates MB/min rates on bitrate change
         rec.set_recorder_mode("Advance")
+        qapp.processEvents()
+        assert rec._conv_src_input.isReadOnly() is True
+        assert rec._conv_dst_input.isReadOnly() is True
+        assert rec._conv_src_input.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+        assert rec._conv_dst_input.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+        assert rec._conv_browse_btn.text() == "Browse Source..."
+        assert rec._conv_browse_btn.minimumWidth() >= 135
+        assert rec._conv_save_as_btn.minimumWidth() >= 135
+        assert rec._conv_run_btn.minimumWidth() >= 155
+        assert rec._conv_run_btn.minimumHeight() >= 34
+        # Verify zero vertical/bounding overlap among Source, Destination & Convert rows
+        assert not rec._conv_src_input.geometry().intersects(rec._conv_dst_input.geometry())
+        assert not rec._conv_browse_btn.geometry().intersects(rec._conv_save_as_btn.geometry())
+        assert not rec._conv_save_as_btn.geometry().intersects(rec._conv_run_btn.geometry())
+        assert not rec._conv_src_input.geometry().intersects(rec._conv_browse_btn.geometry())
+        assert not rec._conv_dst_input.geometry().intersects(rec._conv_save_as_btn.geometry())
+
         combo_texts_128 = [rec._format_combo.itemText(i) for i in range(rec._format_combo.count())]
         assert any(".ogg (Opus)" in txt and "0.17 MB/min" in txt for txt in combo_texts_128)
         assert any(".wav (PCM)" in txt and "10.1 MB/min" in txt for txt in combo_texts_128)
